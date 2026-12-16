@@ -195,14 +195,20 @@ pub fn methods_for(name: &str) -> Vec<Method> {
         argv.extend(["apt-get", "install", "-y", "-qq", apt].iter().map(|s| s.to_string()));
         v.push(Method { label: format!("apt-get install {}", apt), argv });
     }
+    // argv[0] is the resolved real path, not the bare name: a bare name makes the OS do its own
+    // PATH lookup at spawn time, which can pick a stale distro binary that locate_bin() skipped.
+    // The label keeps the bare word for readability.
     if !cargo.is_empty() && have("cargo") {
-        v.push(Method { label: format!("cargo install {}", cargo), argv: vec!["cargo".into(), "install".into(), cargo.into()] });
+        let bin = locate_bin("cargo").map(|p| p.display().to_string()).unwrap_or_else(|| "cargo".into());
+        v.push(Method { label: format!("cargo install {}", cargo), argv: vec![bin, "install".into(), cargo.into()] });
     }
     if !go.is_empty() && have("go") {
-        v.push(Method { label: format!("go install {}", go), argv: vec!["go".into(), "install".into(), go.into()] });
+        let bin = locate_bin("go").map(|p| p.display().to_string()).unwrap_or_else(|| "go".into());
+        v.push(Method { label: format!("go install {}", go), argv: vec![bin, "install".into(), go.into()] });
     }
     if !pipx.is_empty() && have("pipx") {
-        v.push(Method { label: format!("pipx install {}", pipx), argv: vec!["pipx".into(), "install".into(), pipx.into()] });
+        let bin = locate_bin("pipx").map(|p| p.display().to_string()).unwrap_or_else(|| "pipx".into());
+        v.push(Method { label: format!("pipx install {}", pipx), argv: vec![bin, "install".into(), pipx.into()] });
     }
     v
 }
@@ -247,12 +253,41 @@ pub fn install(name: &str, why: &str, yes: bool, apt_updated: &mut bool, out: &O
     false
 }
 
+/// Best-effort, silent refresh of an already-installed cargo/go/pipx-managed tool to its latest
+/// version. Never asks, never logs failure loudly - a failed refresh just means the existing
+/// binary keeps being used, same as before this existed. Cheap and idempotent if already current:
+/// `go install x@latest` always re-resolves the latest tag and skips rebuilding via Go's build
+/// cache when unchanged; `cargo install x` checks the registry index and no-ops if the installed
+/// version is already newest; `pipx upgrade x` is a quick no-op too. apt-managed tools are
+/// intentionally left alone here - a full `apt-get update` + upgrade per lookup is too slow and
+/// too privileged to trigger silently on every hunt.
+pub fn ensure_latest(name: &str, out: &Out) {
+    let Some(d) = def_for(name) else { return };
+    let candidate = if !d.cargo.is_empty() && have("cargo") {
+        locate_bin("cargo").map(|p| (vec![p.display().to_string(), "install".into(), d.cargo.to_string()], "cargo"))
+    } else if !d.go.is_empty() && have("go") {
+        locate_bin("go").map(|p| (vec![p.display().to_string(), "install".into(), d.go.to_string()], "go"))
+    } else if !d.pipx.is_empty() && have("pipx") {
+        locate_bin("pipx").map(|p| (vec![p.display().to_string(), "upgrade".into(), d.pipx.to_string()], "pipx"))
+    } else {
+        None
+    };
+    let Some((argv, via)) = candidate else { return };
+    let label = format!("{} (latest-check via {})", name, via);
+    let _ = exec::run(&argv, 120, &label, out);
+    forget();
+}
+
 #[cfg(test)]
 mod rustup_precedence_tests {
     use super::locate_bin;
     use std::fs;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+
+    /// Both tests below mutate process-global HOME/PATH; the test runner is multi-threaded,
+    /// so they must not overlap or they can stomp on each other's env mid-test.
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn make_fake_exe(path: &std::path::Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -268,6 +303,7 @@ mod rustup_precedence_tests {
     /// plain PATH search order would normally find the PATH one first.
     #[test]
     fn rustup_managed_cargo_beats_a_stale_one_earlier_on_path() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("beskar-test-{}", std::process::id()));
         let fake_home = tmp.join("home");
         let fake_path_dir = tmp.join("usr_bin");
@@ -286,5 +322,41 @@ mod rustup_precedence_tests {
         let _ = fs::remove_dir_all(&tmp);
 
         assert_eq!(found, Some(fake_home.join(".cargo/bin/cargo")), "must prefer the rustup-managed cargo over a stale one found via PATH");
+    }
+
+    /// Reproduces the install-step bug: methods_for() must spawn the resolved real path for
+    /// cargo, not the bare "cargo" string - otherwise a stale distro cargo earlier on the child
+    /// process's PATH wins even though locate_bin() (used by `have()`) prefers the rustup one.
+    #[test]
+    fn methods_for_cargo_uses_the_resolved_real_path_not_the_bare_name() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("beskar-test-methodsfor-{}", std::process::id()));
+        let fake_home = tmp.join("home");
+        let fake_path_dir = tmp.join("usr_bin");
+        make_fake_exe(&fake_path_dir.join("cargo"));
+        make_fake_exe(&fake_home.join(".cargo/bin").join("cargo"));
+
+        let old_home = std::env::var_os("HOME");
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var("HOME", &fake_home);
+        std::env::set_var("PATH", &fake_path_dir); // stale cargo is the ONLY thing on PATH
+
+        super::forget(); // don't let a cached lookup from another test leak in
+        let methods = super::methods_for("rusthound"); // catalog entry with a cargo method and no apt method
+
+        if let Some(h) = old_home { std::env::set_var("HOME", h); } else { std::env::remove_var("HOME"); }
+        if let Some(p) = old_path { std::env::set_var("PATH", p); } else { std::env::remove_var("PATH"); }
+        let _ = fs::remove_dir_all(&tmp);
+        super::forget();
+
+        let cargo_method = methods
+            .iter()
+            .find(|m| m.label.starts_with("cargo install"))
+            .expect("rusthound should have a cargo install method");
+        assert_eq!(
+            cargo_method.argv[0],
+            fake_home.join(".cargo/bin/cargo").display().to_string(),
+            "the install argv must use the resolved rustup-managed cargo path, not the bare \"cargo\" string"
+        );
     }
 }
