@@ -50,7 +50,7 @@ pub const CATALOG: &[ToolDef] = &[
     t!("subfinder", &["subfinder"], "dns", "passive+active subdomain enumeration", true, "subfinder", "", "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest", ""),
     t!("assetfinder", &["assetfinder"], "dns", "subdomain enumeration via public sources", true, "", "", "github.com/tomnomnom/assetfinder@latest", ""),
     t!("bloodhound-python", &["bloodhound-python", "bloodhound.py"], "active directory", "collects AD data for BloodHound (ldap/smb/wmi)", true, "", "", "", "bloodhound"),
-    t!("rusthound", &["rusthound", "rusthound-ce"], "active directory", "Rust BloodHound collector, faster than bloodhound-python", true, "", "rusthound", "", ""),
+    t!("rusthound", &["rusthound", "rusthound-ce"], "active directory", "Rust BloodHound collector, faster than bloodhound-python (installs rusthound-ce, the BloodHound-CE-compatible fork)", true, "", "rusthound-ce", "", ""),
     t!("ldapsearch", &["ldapsearch"], "active directory", "raw LDAP queries", false, "ldap-utils", "", "", ""),
     t!("testssl.sh", &["testssl.sh", "testssl"], "tls", "deep TLS/cipher/vuln audit (heartbleed, POODLE, ...)", true, "testssl.sh", "", "", ""),
     t!("wpscan", &["wpscan"], "web fingerprint", "WordPress-specific vuln + enum scanner", true, "wpscan", "", "", "wpscan"),
@@ -83,7 +83,42 @@ fn is_exec(p: &Path) -> bool {
 }
 
 fn home() -> PathBuf {
+    // Prefer the real (sudo-invoking) user's home over a possibly-reset $HOME when running
+    // under sudo. ensure_root() in main.rs already pins $HOME correctly for beskar's OWN internal
+    // sudo re-exec, but a user who types `sudo beskar ...` themselves starts the process as root
+    // from the very beginning, before any of beskar's own code runs - sudo's env_reset typically
+    // sets $HOME to root's home in that case, which silently breaks rustup-managed tool lookup
+    // (~/.cargo/bin resolves to the wrong home entirely). SUDO_USER is the standard env var sudo
+    // sets on the process it elevates, regardless of who did the elevating.
+    if let Ok(user) = std::env::var("SUDO_USER") {
+        if !user.is_empty() {
+            if let Some(h) = sudo_user_home(&user) {
+                return h;
+            }
+        }
+    }
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
+}
+
+/// Resolve a username's home directory via `getent passwd` (the standard NSS-aware lookup,
+/// handles LDAP/sssd-backed users too, not just /etc/passwd), falling back to the conventional
+/// `/home/<user>` if getent isn't available, fails, or the result isn't a real directory.
+fn sudo_user_home(user: &str) -> Option<PathBuf> {
+    if let Ok(out) = std::process::Command::new("getent").arg("passwd").arg(user).output() {
+        if out.status.success() {
+            if let Ok(line) = String::from_utf8(out.stdout) {
+                let fields: Vec<&str> = line.trim().split(':').collect();
+                if fields.len() >= 6 && !fields[5].is_empty() {
+                    let p = PathBuf::from(fields[5]);
+                    if p.is_dir() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    let guess = PathBuf::from("/home").join(user);
+    guess.is_dir().then_some(guess)
 }
 
 fn extra_dirs() -> Vec<PathBuf> {
