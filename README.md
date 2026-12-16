@@ -27,7 +27,7 @@ the distro's own `cargo` package is:
 git clone https://github.com/B3SK4RR/Amban.git
 cd Amban
 ./install.sh
-beskar tools -y
+sudo beskar tools -y
 ```
 
 `beskar tools -y` prints the armory once, asks for sudo a single time if
