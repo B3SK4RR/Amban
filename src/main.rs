@@ -254,6 +254,7 @@ fn hunt(o: Opts) -> Result<i32, String> {
     // On --resume it is whatever this engagement already recorded for the host.
     let resumed = match &o.resume {
         Some(sel) => Some(store.resolve_engagement(sel)?),
+        None if o.label.is_none() => store.find_latest_target(&o.target).map(|(eng, _)| eng),
         None => None,
     };
     let already = resumed.and_then(|eng| store.find_target(eng, &o.target)).map(|t| store.authorized(t)).unwrap_or(false);
@@ -265,7 +266,7 @@ fn hunt(o: Opts) -> Result<i32, String> {
         }
     }
 
-    // --resume continues an engagement; anything else starts a brand-new row, never a reused one.
+    // --resume, or a bare run against a host already in some engagement, continues that engagement; --label (or a genuinely new host) starts a brand-new one.
     let eng = match resumed {
         Some(id) => id,
         None => store.create_engagement(o.label.as_deref())?,
