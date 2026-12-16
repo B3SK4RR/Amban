@@ -198,6 +198,7 @@ fn hunt(o: Opts) -> Result<i32, String> {
     if o.plain {
         let out = out::Out::plain(loot);
         engine::run(&mut ctx, &out);
+        offer_wbird_handoff(o.yes);
         return Ok(0);
     }
 
@@ -229,7 +230,69 @@ fn hunt(o: Opts) -> Result<i32, String> {
         None => ui::meh("stood down before the hunt reported back. what ran is in the fact store (beskar show)."),
     }
     println!();
+    offer_wbird_handoff(o.yes);
     Ok(0)
+}
+
+/// At the end of a hunt, offer to hand off to wbird (the COA generator that reads this same
+/// fact store): fetch+build it if it isn't on this box yet, then optionally spawn it pointed
+/// at the db this hunt just wrote to. Only on a real terminal - there's no one to answer the
+/// prompts otherwise, and nothing useful to attach an interactive TUI to.
+fn offer_wbird_handoff(auto_fetch: bool) {
+    if !ui::is_tty() {
+        return;
+    }
+
+    let wbird_bin = match bootstrap::which("wbird") {
+        Some(p) => p,
+        None => {
+            let go = auto_fetch || ui::ask("wbird (COA planner over this fact store) isn't installed. fetch and build it now?");
+            if !go {
+                return;
+            }
+            let src = store::data_dir().join("wbird-src");
+            let clone_ok = if src.join(".git").is_dir() {
+                std::process::Command::new("git").args(["-C"]).arg(&src).args(["pull", "--ff-only"]).status()
+            } else {
+                if let Some(parent) = src.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::process::Command::new("git").args(["clone", "--depth", "1", "https://github.com/B3SK4RR/wbird"]).arg(&src).status()
+            };
+            match clone_ok {
+                Ok(s) if s.success() => {}
+                _ => {
+                    ui::fail("couldn't fetch wbird - check your network and try again (beskar is fine either way)");
+                    return;
+                }
+            }
+            match std::process::Command::new("./install.sh").current_dir(&src).status() {
+                Ok(s) if s.success() => {}
+                _ => {
+                    ui::fail("wbird's install.sh didn't finish cleanly - see its output above");
+                    return;
+                }
+            }
+            tools::forget(); // the cache above remembers wbird as absent; it just got installed
+            match bootstrap::which("wbird") {
+                Some(p) => p,
+                None => {
+                    ui::fail("wbird installed, but isn't resolving on PATH yet - open a new shell and run it by hand: wbird");
+                    return;
+                }
+            }
+        }
+    };
+
+    if !ui::ask("continue in wbird now?") {
+        return;
+    }
+    let db = store::data_dir().join("beskar.db");
+    println!();
+    match std::process::Command::new(&wbird_bin).arg(&db).status() {
+        Ok(_) => {}
+        Err(e) => ui::fail(&format!("couldn't launch wbird: {}", e)),
+    }
 }
 
 fn cmd_show(args: &[String]) -> i32 {
