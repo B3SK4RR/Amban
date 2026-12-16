@@ -64,7 +64,6 @@ fn help() {
     println!();
 }
 
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
@@ -390,14 +389,35 @@ pub(crate) fn fetch_wbird() -> Option<PathBuf> {
 
 /// Spawn wbird pointed at this run's fact store and the engagement it just hunted, as a normal
 /// child process beskar waits on. `--engagement` keeps wbird on that exact engagement rather than
-/// guessing "newest".
+/// guessing "newest". Prefers the native wbird-gui app over the plain TUI when a display's up and
+/// wbird-gui is actually installed - falls back to the TUI otherwise (the common case for a
+/// headless SSH engagement box with no display at all).
 pub(crate) fn launch_wbird(wbird_bin: &Path, engagement_id: i64) {
     let db = store::db_path();
+    let bin: PathBuf = if has_display() {
+        match bootstrap::which("wbird-gui") {
+            Some(gui) => {
+                ui::info("a display's up and wbird-gui's installed - launching the native GUI instead of the plain TUI");
+                gui
+            }
+            None => wbird_bin.to_path_buf(),
+        }
+    } else {
+        wbird_bin.to_path_buf()
+    };
     println!();
-    match std::process::Command::new(wbird_bin).arg(&db).arg("--engagement").arg(engagement_id.to_string()).status() {
+    match std::process::Command::new(&bin).arg(&db).arg("--engagement").arg(engagement_id.to_string()).status() {
         Ok(_) => {}
         Err(e) => ui::fail(&format!("couldn't launch wbird: {}", e)),
     }
+}
+
+/// Best-effort check for a usable graphical display (X11 or Wayland) - env vars are the
+/// standard, portable signal; a headless SSH session typically has neither set, while a local
+/// session or a VNC/remote-desktop session typically has at least one.
+fn has_display() -> bool {
+    std::env::var("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false)
+        || std::env::var("WAYLAND_DISPLAY").map(|v| !v.is_empty()).unwrap_or(false)
 }
 
 /// At the end of a hunt, offer to hand off to wbird (the COA generator that reads this same
@@ -707,5 +727,45 @@ fn install_missing(missing: &[&tools::ToolDef], rs: &rules::RuleSet, yes: bool) 
             boot.install_pkg("seclists", &format!("wordlist `{}` missing", name), &out);
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::has_display;
+    use std::sync::Mutex;
+
+    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_env(display: Option<&str>, wayland: Option<&str>) -> bool {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_display = std::env::var_os("DISPLAY");
+        let prev_wayland = std::env::var_os("WAYLAND_DISPLAY");
+        match display {
+            Some(v) => std::env::set_var("DISPLAY", v),
+            None => std::env::remove_var("DISPLAY"),
+        }
+        match wayland {
+            Some(v) => std::env::set_var("WAYLAND_DISPLAY", v),
+            None => std::env::remove_var("WAYLAND_DISPLAY"),
+        }
+        let result = has_display();
+        match prev_display {
+            Some(v) => std::env::set_var("DISPLAY", v),
+            None => std::env::remove_var("DISPLAY"),
+        }
+        match prev_wayland {
+            Some(v) => std::env::set_var("WAYLAND_DISPLAY", v),
+            None => std::env::remove_var("WAYLAND_DISPLAY"),
+        }
+        result
+    }
+
+    #[test]
+    fn has_display_cases() {
+        assert!(!with_env(None, None), "both unset => no display");
+        assert!(with_env(Some(":1"), None), "DISPLAY set => display");
+        assert!(with_env(None, Some("wayland-0")), "WAYLAND_DISPLAY set => display");
+        assert!(!with_env(Some(""), Some("")), "both set but empty => no display");
     }
 }
