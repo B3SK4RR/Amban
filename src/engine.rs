@@ -47,6 +47,8 @@ pub struct Ctx {
     pub rs: Arc<RuleSet>,
     pub store: Store,
     pub boot: Boot,
+    /// The engagement this hunt writes to. Discovered hosts get target rows under it.
+    pub eng: i64,
     pub tid: i64,
     pub loot: PathBuf,
     pub started: i64,
@@ -171,6 +173,7 @@ fn run_concurrent(c: &mut Ctx, out: &Out, svcs: Vec<Svc>) -> Result<(), String> 
         let o = c.o.clone();
         let rs = Arc::clone(&c.rs);
         let tid = c.tid;
+        let eng = c.eng;
         let loot = c.loot.clone();
         let profile = c.profile;
         let out = out.for_lane(&format!("lane{}", lane));
@@ -184,7 +187,7 @@ fn run_concurrent(c: &mut Ctx, out: &Out, svcs: Vec<Svc>) -> Result<(), String> 
                 }
             };
             let boot = Boot::new(o.yes);
-            let mut wc = Ctx { o, rs, store, boot, tid, loot, started: ui::now(), tally: Tally::default(), profile, lane };
+            let mut wc = Ctx { o, rs, store, boot, eng, tid, loot, started: ui::now(), tally: Tally::default(), profile, lane };
             loop {
                 if out.cancelled() {
                     return wc.tally;
@@ -630,10 +633,7 @@ fn execute(c: &mut Ctx, out: &Out, s: &Svc, canon: &str, fp: &str, sp: &StepSpec
         output_path: out_path.display().to_string(),
         started,
     });
-    // lessons record the host string they fired on, so a host the scope filter excluded teaches nothing
-    if c.tid != crate::store::NO_TARGET {
-        c.store.bump_lesson(canon, &s.product.to_lowercase(), &sp.rule_id, &status, &c.o.target, &evidence);
-    }
+    c.store.bump_lesson(canon, &s.product.to_lowercase(), &sp.rule_id, &status, &c.o.target, &evidence);
     record_credential_signals(&c.store, c.tid, &sp.rule_id, s, canon, run_id, &combined);
     if status == "finding" {
         if let Some(r) = &sp.rule {
@@ -952,6 +952,15 @@ fn chase_subdomain_enum(wc: &mut Ctx, out: &Out, domain: &str) {
     let _ = std::fs::write(&list_path, sorted.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
     out.log(Kind::Win, 1, &format!("subdomain-enum: {} unique name(s) written to {}", all.len(), list_path.display()));
 
+    // Bookkeeping only: each discovered name gets a target row in this hunt's engagement so it
+    // shows up in `beskar show`/`diff`. No authorization is granted and no scan is queued.
+    let found: Vec<String> = sorted.iter().map(|s| s.to_string()).collect();
+    match record_discovered_hosts(&wc.store, wc.eng, &wc.o.target, &found) {
+        Ok(ids) if !ids.is_empty() => out.log(Kind::Info, 1, &format!("recorded {} discovered host(s) as tracked targets in this engagement (seen only, not authorized, not scanned)", ids.len())),
+        Ok(_) => {}
+        Err(e) => out.log(Kind::Warn, 1, &format!("could not record discovered hosts: {}", e)),
+    }
+
     let mut live_hosts: Vec<String> = vec![];
     if !all.is_empty() && (tools::find("httpx").is_some() || wc_ensure(wc, out, "httpx")) {
         let cmd = format!("httpx -l {} -silent -title -status-code -tech-detect", list_path.display());
@@ -982,6 +991,17 @@ fn chase_subdomain_enum(wc: &mut Ctx, out: &Out, domain: &str) {
         }
     }
     out.service_done(0, "chase");
+}
+
+/// Writes one target row per discovered name into `eng`, skipping the literal CLI target (already
+/// has its row). Returns the row ids. This creates rows and nothing else: it starts no rule, no
+/// probe and no chase, and `authorized_at` stays unset, so a discovered host is never authorized.
+pub fn record_discovered_hosts(store: &Store, eng: i64, literal_target: &str, found: &[String]) -> Result<Vec<i64>, String> {
+    let mut ids = vec![];
+    for h in found.iter().filter(|h| !h.eq_ignore_ascii_case(literal_target)) {
+        ids.push(store.target_id(eng, h)?);
+    }
+    Ok(ids)
 }
 
 fn wc_ensure(wc: &Ctx, out: &Out, tool: &str) -> bool {
@@ -1037,4 +1057,82 @@ fn chase_bloodhound(wc: &mut Ctx, out: &Out, domain: &str, dc: &str) {
         }
     }
     out.service_done(1, "chase");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh on-disk store in the OS temp dir, never BESKAR_HOME.
+    fn temp_store(tag: &str) -> (Store, PathBuf) {
+        let p = std::env::temp_dir().join(format!("beskar-engine-test-{}-{}-{}.db", tag, std::process::id(), ui::now()));
+        let _ = std::fs::remove_file(&p);
+        (Store::open_at(&p).unwrap(), p)
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn discovered_hosts_get_rows_in_the_hunt_engagement() {
+        let (st, p) = temp_store("disc");
+        let eng = st.create_engagement(Some("hunt")).unwrap();
+        let other = st.create_engagement(Some("other")).unwrap();
+        let literal = "lab.example";
+        st.target_id(eng, literal).unwrap();
+
+        let ids = record_discovered_hosts(&st, eng, literal, &names(&["api.lab.example", "lab.example", "dev.lab.example"])).unwrap();
+        // the literal target is skipped here: it already has its row
+        assert_eq!(ids.len(), 2);
+        assert!(st.find_target(eng, "api.lab.example").is_some());
+        assert!(st.find_target(eng, "dev.lab.example").is_some());
+        assert!(st.find_target(other, "api.lab.example").is_none(), "discovery must stay inside its engagement");
+        assert_eq!(st.engagements().iter().find(|e| e.id == eng).unwrap().targets, 3);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn same_discovered_name_in_two_engagements_does_not_collide() {
+        let (st, p) = temp_store("collide");
+        let a = st.create_engagement(Some("client-a")).unwrap();
+        let b = st.create_engagement(Some("client-b")).unwrap();
+        let ia = record_discovered_hosts(&st, a, "lab.example", &names(&["api.lab.example"])).unwrap();
+        let ib = record_discovered_hosts(&st, b, "lab.example", &names(&["api.lab.example"])).unwrap();
+        assert_eq!(ia.len(), 1);
+        assert_eq!(ib.len(), 1);
+        assert_ne!(ia[0], ib[0], "same discovered name in two engagements is two rows");
+        assert_eq!(st.find_target(a, "api.lab.example"), Some(ia[0]));
+        assert_eq!(st.find_target(b, "api.lab.example"), Some(ib[0]));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn creating_a_discovered_row_is_inert() {
+        // creating the row starts no scan and records no run, service or fact, and grants no authorization
+        let (st, p) = temp_store("inert");
+        let eng = st.create_engagement(Some("hunt")).unwrap();
+        let before: i64 = st.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM services)+(SELECT COUNT(*) FROM credentials)+(SELECT COUNT(*) FROM access_levels)+(SELECT COUNT(*) FROM lessons)",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+
+        let ids = record_discovered_hosts(&st, eng, "lab.example", &names(&["api.lab.example", "vpn.lab.example"])).unwrap();
+        assert_eq!(ids.len(), 2);
+
+        let after: i64 = st.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM runs)+(SELECT COUNT(*) FROM services)+(SELECT COUNT(*) FROM credentials)+(SELECT COUNT(*) FROM access_levels)+(SELECT COUNT(*) FROM lessons)",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(before, after, "a target row alone must not add any run, service, fact or lesson");
+        for id in &ids {
+            assert!(!st.authorized(*id), "a discovered host is seen, not authorized");
+            assert!(st.services_of(*id).is_empty());
+            assert!(st.latest_runs(*id).is_empty());
+        }
+        assert_eq!(st.facts(eng).targets.get("api.lab.example"), Some(&false));
+        let _ = std::fs::remove_file(p);
+    }
 }

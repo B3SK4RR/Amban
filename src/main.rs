@@ -7,7 +7,6 @@ mod llm;
 mod out;
 mod rules;
 mod scan;
-mod scope;
 mod store;
 mod target;
 mod panes;
@@ -17,7 +16,7 @@ mod ui;
 
 use engine::{Ctx, Opts};
 use std::path::{Path, PathBuf};
-use store::{Store, NO_TARGET};
+use store::Store;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -269,14 +268,7 @@ fn hunt(o: Opts) -> Result<i32, String> {
     };
     store.touch_engagement(eng);
     let tid = store.target_id(eng, &o.target)?;
-    if tid == NO_TARGET {
-        ui::warn(&format!(
-            "{} is loopback, private or link-local (or resolves there), so the scope filter keeps it out of the fact store. the hunt still runs; nothing about it is saved.",
-            ui::bold(&o.target)
-        ));
-    } else {
-        store.authorize(tid);
-    }
+    store.authorize(tid);
 
     let started = ui::now();
     let ts_dir = ui::fmt_ts(started).replace([' ', ':'], "-");
@@ -284,7 +276,7 @@ fn hunt(o: Opts) -> Result<i32, String> {
     std::fs::create_dir_all(&loot).map_err(|e| format!("cannot create {}: {}", loot.display(), e))?;
 
     let target = o.target.clone();
-    let mut ctx = Ctx { o: o.clone(), rs, store, boot, tid, loot: loot.clone(), started, tally: out::Tally::default(), profile: o.profile.unwrap_or(scan::Profile::Loud), lane: 0 };
+    let mut ctx = Ctx { o: o.clone(), rs, store, boot, eng, tid, loot: loot.clone(), started, tally: out::Tally::default(), profile: o.profile.unwrap_or(scan::Profile::Loud), lane: 0 };
 
     if o.plain {
         let out = out::Out::plain(loot);
