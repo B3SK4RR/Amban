@@ -124,6 +124,19 @@ fn shallow_find(base: &Path, bin: &str, depth: u8, budget: &mut u32) -> Option<P
 }
 
 fn locate_bin(bin: &str) -> Option<PathBuf> {
+    // A rustup-managed toolchain always wins for these three, even if a stale
+    // distro package shadows it earlier on PATH. Without this, a shell that
+    // launched beskar before rustup updated PATH (e.g. right after install.sh
+    // bootstrapped it in a *different* shell) silently falls back to an old
+    // apt-installed cargo/rustc that's too old for current crates - this bit
+    // `cargo install rusthound` in practice (time-macros needing rustc 1.88+
+    // while the shell's PATH still resolved apt's 1.85.1 cargo first).
+    if matches!(bin, "cargo" | "rustc" | "rustup") {
+        let managed = home().join(".cargo/bin").join(bin);
+        if is_exec(&managed) {
+            return Some(managed);
+        }
+    }
     if let Some(path) = std::env::var_os("PATH") {
         if let Some(p) = std::env::split_paths(&path).map(|d| d.join(bin)).find(|p| is_exec(p)) {
             return Some(p);
@@ -232,4 +245,46 @@ pub fn install(name: &str, why: &str, yes: bool, apt_updated: &mut bool, out: &O
         out.log(Kind::Warn, 1, &format!("{} didn't work", m.label));
     }
     false
+}
+
+#[cfg(test)]
+mod rustup_precedence_tests {
+    use super::locate_bin;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn make_fake_exe(path: &std::path::Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = fs::File::create(path).unwrap();
+        writeln!(f, "#!/bin/sh\necho fake").unwrap();
+        let mut perm = f.metadata().unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(path, perm).unwrap();
+    }
+
+    /// Reproduces the real bug: a stale distro `cargo` earlier on PATH must
+    /// NOT shadow a rustup-managed one sitting in ~/.cargo/bin, even though
+    /// plain PATH search order would normally find the PATH one first.
+    #[test]
+    fn rustup_managed_cargo_beats_a_stale_one_earlier_on_path() {
+        let tmp = std::env::temp_dir().join(format!("beskar-test-{}", std::process::id()));
+        let fake_home = tmp.join("home");
+        let fake_path_dir = tmp.join("usr_bin");
+        make_fake_exe(&fake_path_dir.join("cargo"));
+        make_fake_exe(&fake_home.join(".cargo/bin").join("cargo"));
+
+        let old_home = std::env::var_os("HOME");
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var("HOME", &fake_home);
+        std::env::set_var("PATH", &fake_path_dir); // stale cargo is the ONLY thing on PATH
+
+        let found = locate_bin("cargo");
+
+        if let Some(h) = old_home { std::env::set_var("HOME", h); } else { std::env::remove_var("HOME"); }
+        if let Some(p) = old_path { std::env::set_var("PATH", p); } else { std::env::remove_var("PATH"); }
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(found, Some(fake_home.join(".cargo/bin/cargo")), "must prefer the rustup-managed cargo over a stale one found via PATH");
+    }
 }
