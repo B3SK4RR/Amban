@@ -57,6 +57,10 @@ pub enum AskKind {
     Noisy,
     Install,
     Fix,
+    /// Store-quota prompt (review stale engagements). Only ever raised by the TUI, never the plain path.
+    Retention,
+    /// Confirm deleting one engagement. TUI only, same as `Retention`.
+    RetentionDelete,
 }
 
 #[derive(Clone, Debug)]
@@ -294,6 +298,7 @@ impl Out {
                         println!("{}  {}", pre, ui::steel(&a.cmd));
                         ui::ask("apply this fix and retry?")
                     }
+                    AskKind::Retention | AskKind::RetentionDelete => false,
                     AskKind::Noisy => {
                         println!("{}{} {} {}", pre, ui::orange("◌"), ui::bold(&a.title), ui::dim(&a.why));
                         println!("{}  {}", pre, ui::dim(&a.cmd));

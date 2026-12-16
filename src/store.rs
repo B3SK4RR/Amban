@@ -1,6 +1,7 @@
+use crate::engagement::{is_stale, Facts};
 use rusqlite::{params, Connection};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> PathBuf {
     if let Ok(h) = std::env::var("BESKAR_HOME") {
@@ -21,6 +22,26 @@ pub fn config_dir() -> PathBuf {
     }
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config/beskar")
 }
+
+/// Path of the fact store inside `data_dir()`.
+pub fn db_path() -> PathBuf {
+    data_dir().join("beskar.db")
+}
+
+/// Bytes the fact store occupies on disk, including SQLite's WAL and shared-memory side files.
+/// Loot directories are not counted: deleting an engagement from the store doesn't remove them.
+pub fn db_bytes() -> u64 {
+    let db = db_path();
+    ["", "-wal", "-shm"].iter().map(|suffix| std::fs::metadata(format!("{}{}", db.display(), suffix)).map(|m| m.len()).unwrap_or(0)).sum()
+}
+
+/// Target id returned for a host the scope filter excludes. Real rows start at 1, so every
+/// write method treats 0 as "don't persist" and does nothing.
+pub const NO_TARGET: i64 = 0;
+
+/// Pre-engagement rows are folded into this engagement on first run after the upgrade.
+pub const LEGACY_ENGAGEMENT_ID: i64 = 1;
+pub const LEGACY_LABEL: &str = "legacy-pre-engagement-data";
 
 pub struct Store {
     pub conn: Connection,
@@ -97,6 +118,16 @@ pub struct AccessRow {
     pub evidence: String,
 }
 
+/// One row of `beskar engagements` / the retention prompt.
+#[derive(Clone, Debug)]
+pub struct EngagementRow {
+    pub id: i64,
+    pub label: Option<String>,
+    pub created: i64,
+    pub last_touched: i64,
+    pub targets: i64,
+}
+
 /// Lets a caller pin a credential/access-level fact to the exact run/port/service that produced
 /// it (wbird's graph wants that for service-scoped edges), without forcing every call site to
 /// know it — `smb_domain_signal`-style free-text matches genuinely don't have a single port/run.
@@ -109,7 +140,8 @@ pub struct FactOrigin<'a> {
 }
 
 const SCHEMA: &str = "PRAGMA journal_mode=WAL;
-     CREATE TABLE IF NOT EXISTS targets(id INTEGER PRIMARY KEY, host TEXT UNIQUE NOT NULL, first_seen INTEGER, last_seen INTEGER, authorized_at INTEGER);
+     CREATE TABLE IF NOT EXISTS engagements(id INTEGER PRIMARY KEY, label TEXT, created INTEGER NOT NULL, last_touched INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS targets(id INTEGER PRIMARY KEY, engagement_id INTEGER NOT NULL REFERENCES engagements(id), host TEXT NOT NULL, first_seen INTEGER, last_seen INTEGER, authorized_at INTEGER, UNIQUE(engagement_id, host));
      CREATE TABLE IF NOT EXISTS services(target_id INTEGER, port INTEGER, proto TEXT, state TEXT, name TEXT, canon TEXT, product TEXT, version TEXT, extra TEXT, tunnel TEXT, fingerprint TEXT, scripts TEXT, last_seen INTEGER, PRIMARY KEY(target_id,port,proto));
      CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, target_id INTEGER, port INTEGER, proto TEXT, rule_id TEXT, fingerprint TEXT, risk TEXT, cmd TEXT, why TEXT, status TEXT, evidence TEXT, exit_code INTEGER, secs REAL, output_path TEXT, started INTEGER);
      CREATE INDEX IF NOT EXISTS runs_lookup ON runs(target_id,port,proto,rule_id);
@@ -118,30 +150,110 @@ const SCHEMA: &str = "PRAGMA journal_mode=WAL;
      CREATE TABLE IF NOT EXISTS credentials(target_id INTEGER, principal TEXT, secret TEXT, kind TEXT, source_rule TEXT, run_id INTEGER, port INTEGER, proto TEXT, service TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,secret));
      CREATE TABLE IF NOT EXISTS access_levels(target_id INTEGER, principal TEXT, level TEXT, source_rule TEXT, run_id INTEGER, port INTEGER, proto TEXT, service TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,level));";
 
+fn es<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+/// Stores from before engagements had `targets(host UNIQUE)` and no engagement_id. Rebuilds the
+/// table with the new shape, keeping every target id, so services/runs/credentials still point at
+/// the same rows, and files all of them under the legacy engagement. Runs once; a no-op after that.
+fn migrate_targets(conn: &Connection) -> Result<(), String> {
+    let has_targets: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='targets'", [], |r| r.get(0)).map_err(es)?;
+    if has_targets == 0 {
+        return Ok(());
+    }
+    let has_engagement: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('targets') WHERE name='engagement_id'", [], |r| r.get(0)).map_err(es)?;
+    if has_engagement > 0 {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(es)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS engagements(id INTEGER PRIMARY KEY, label TEXT, created INTEGER NOT NULL, last_touched INTEGER NOT NULL);").map_err(es)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO engagements(id,label,created,last_touched) VALUES(?1,?2,?3,?3)",
+        params![LEGACY_ENGAGEMENT_ID, LEGACY_LABEL, crate::ui::now()],
+    )
+    .map_err(es)?;
+    tx.execute_batch(&format!(
+        "CREATE TABLE targets_v2(id INTEGER PRIMARY KEY, engagement_id INTEGER NOT NULL REFERENCES engagements(id), host TEXT NOT NULL, first_seen INTEGER, last_seen INTEGER, authorized_at INTEGER, UNIQUE(engagement_id, host));
+         INSERT INTO targets_v2(id,engagement_id,host,first_seen,last_seen,authorized_at) SELECT id,{},host,first_seen,last_seen,authorized_at FROM targets;
+         DROP TABLE targets;
+         ALTER TABLE targets_v2 RENAME TO targets;",
+        LEGACY_ENGAGEMENT_ID
+    ))
+    .map_err(es)?;
+    tx.commit().map_err(es)
+}
+
 impl Store {
     pub fn open() -> Result<Store, String> {
         let dir = data_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-        let conn = Connection::open(dir.join("beskar.db")).map_err(|e| e.to_string())?;
-        conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        Store::open_at(&dir.join("beskar.db"))
+    }
+
+    pub fn open_at(path: &Path) -> Result<Store, String> {
+        let conn = Connection::open(path).map_err(es)?;
+        Store::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Store, String> {
+        migrate_targets(&conn)?;
+        conn.execute_batch(SCHEMA).map_err(es)?;
         Ok(Store { conn })
     }
 
-    pub fn target_id(&self, host: &str) -> Result<i64, String> {
+    /// Creates a new engagement row. Every hunt that isn't `--resume` starts one.
+    pub fn create_engagement(&self, label: Option<&str>) -> Result<i64, String> {
+        let now = crate::ui::now();
+        self.conn.execute("INSERT INTO engagements(label,created,last_touched) VALUES(?1,?2,?2)", params![label, now]).map_err(es)?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn touch_engagement(&self, id: i64) {
+        let _ = self.conn.execute("UPDATE engagements SET last_touched=?2 WHERE id=?1", params![id, crate::ui::now()]);
+    }
+
+    /// Resolves `--resume <id|label>`. A label must match exactly one engagement.
+    pub fn resolve_engagement(&self, sel: &str) -> Result<i64, String> {
+        if let Ok(id) = sel.parse::<i64>() {
+            let exists: i64 = self.conn.query_row("SELECT COUNT(*) FROM engagements WHERE id=?1", params![id], |r| r.get(0)).map_err(es)?;
+            return if exists > 0 { Ok(id) } else { Err(format!("no engagement #{}", id)) };
+        }
+        let mut st = self.conn.prepare("SELECT id FROM engagements WHERE label=?1 ORDER BY last_touched DESC").map_err(es)?;
+        let ids: Vec<i64> = st.query_map(params![sel], |r| r.get(0)).map_err(es)?.flatten().collect();
+        match ids.as_slice() {
+            [] => Err(format!("no engagement labelled `{}`", sel)),
+            [one] => Ok(*one),
+            many => Err(format!("label `{}` is on {} engagements ({}); resume by id", sel, many.len(), many.iter().map(|i| format!("#{}", i)).collect::<Vec<_>>().join(", "))),
+        }
+    }
+
+    /// Upserts the (engagement, host) row. Hosts the scope filter excludes return `NO_TARGET` and
+    /// write nothing: that is the single point where a node becomes a persisted target row.
+    pub fn target_id(&self, engagement_id: i64, host: &str) -> Result<i64, String> {
+        if crate::scope::excluded(host) {
+            return Ok(NO_TARGET);
+        }
         let now = crate::ui::now();
         self.conn
             .execute(
-                "INSERT INTO targets(host,first_seen,last_seen) VALUES(?1,?2,?2) ON CONFLICT(host) DO UPDATE SET last_seen=?2",
-                params![host, now],
+                "INSERT INTO targets(engagement_id,host,first_seen,last_seen) VALUES(?1,?2,?3,?3) ON CONFLICT(engagement_id,host) DO UPDATE SET last_seen=?3",
+                params![engagement_id, host, now],
             )
-            .map_err(|e| e.to_string())?;
-        self.conn
-            .query_row("SELECT id FROM targets WHERE host=?1", params![host], |r| r.get(0))
-            .map_err(|e| e.to_string())
+            .map_err(es)?;
+        self.conn.query_row("SELECT id FROM targets WHERE engagement_id=?1 AND host=?2", params![engagement_id, host], |r| r.get(0)).map_err(es)
     }
 
-    pub fn find_target(&self, host: &str) -> Option<i64> {
-        self.conn.query_row("SELECT id FROM targets WHERE host=?1", params![host], |r| r.get(0)).ok()
+    /// The target row for (engagement, host), if this engagement has one. Never creates it.
+    pub fn find_target(&self, engagement_id: i64, host: &str) -> Option<i64> {
+        self.conn.query_row("SELECT id FROM targets WHERE engagement_id=?1 AND host=?2", params![engagement_id, host], |r| r.get(0)).ok()
+    }
+
+    /// Most recently seen (engagement, target) pair for a host, across all engagements.
+    pub fn find_latest_target(&self, host: &str) -> Option<(i64, i64)> {
+        self.conn
+            .query_row("SELECT engagement_id, id FROM targets WHERE host=?1 ORDER BY last_seen DESC, id DESC LIMIT 1", params![host], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok()
     }
 
     pub fn authorized(&self, tid: i64) -> bool {
@@ -153,6 +265,9 @@ impl Store {
     }
 
     pub fn authorize(&self, tid: i64) {
+        if tid == NO_TARGET {
+            return;
+        }
         let _ = self.conn.execute("UPDATE targets SET authorized_at=?2 WHERE id=?1", params![tid, crate::ui::now()]);
     }
 
@@ -161,6 +276,9 @@ impl Store {
     }
 
     pub fn upsert_service(&self, tid: i64, s: &crate::scan::Svc, canon: &str, fp: &str) {
+        if tid == NO_TARGET {
+            return;
+        }
         let scripts: String = s.scripts.iter().map(|(i, o)| format!("[{}]\n{}", i, o)).collect::<Vec<_>>().join("\n");
         let _ = self.conn.execute(
             "INSERT INTO services(target_id,port,proto,state,name,canon,product,version,extra,tunnel,fingerprint,scripts,last_seen)
@@ -175,6 +293,9 @@ impl Store {
     /// `origin` is best-effort: a free-text match (secretsdump dump, phrase signal) genuinely
     /// has no single port/run to pin, and that's fine — pass `FactOrigin::default()`.
     pub fn upsert_credential(&self, tid: i64, principal: &str, secret: &str, kind: &str, source_rule: &str, origin: FactOrigin, evidence: &str) {
+        if tid == NO_TARGET {
+            return;
+        }
         let _ = self.conn.execute(
             "INSERT INTO credentials(target_id,principal,secret,kind,source_rule,run_id,port,proto,service,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(target_id,principal,secret) DO UPDATE SET kind=?4,source_rule=?5,run_id=?6,port=?7,proto=?8,service=?9,evidence=?10,last_seen=?11",
@@ -184,6 +305,9 @@ impl Store {
 
     /// Record a confirmed access level (admin, domain_admin, root, system, ...) for a principal.
     pub fn upsert_access_level(&self, tid: i64, principal: &str, level: &str, source_rule: &str, origin: FactOrigin, evidence: &str) {
+        if tid == NO_TARGET {
+            return;
+        }
         let _ = self.conn.execute(
             "INSERT INTO access_levels(target_id,principal,level,source_rule,run_id,port,proto,service,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(target_id,principal,level) DO UPDATE SET source_rule=?4,run_id=?5,port=?6,proto=?7,service=?8,evidence=?9,last_seen=?10",
@@ -226,9 +350,12 @@ impl Store {
             .ok()
     }
 
-    /// Returns the new row's id (0 if the insert itself failed) so a caller can pin a derived
-    /// credential/access-level fact to the run that produced it, via `FactOrigin`.
+    /// Returns the new row's id (0 if the insert itself failed, or the target isn't persisted) so a
+    /// caller can pin a derived credential/access-level fact to the run that produced it, via `FactOrigin`.
     pub fn insert_run(&self, r: &RunRec) -> i64 {
+        if r.target_id == NO_TARGET {
+            return 0;
+        }
         let ok = self.conn.execute(
             "INSERT INTO runs(target_id,port,proto,rule_id,fingerprint,risk,cmd,why,status,evidence,exit_code,secs,output_path,started) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![r.target_id, r.port, r.proto, r.rule_id, r.fingerprint, r.risk, r.cmd, r.why, r.status, r.evidence, r.exit_code, r.secs, r.output_path, r.started],
@@ -330,31 +457,101 @@ impl Store {
         out
     }
 
-    pub fn targets(&self) -> Vec<(String, i64, i64, i64, i64)> {
+    /// Every target row across engagements: (engagement id, host, last seen, open services, runs, findings).
+    pub fn targets(&self) -> Vec<(i64, String, i64, i64, i64, i64)> {
         let mut out = vec![];
         if let Ok(mut st) = self.conn.prepare(
-            "SELECT t.host,t.last_seen,(SELECT COUNT(*) FROM services s WHERE s.target_id=t.id AND s.state='open'),
+            "SELECT t.engagement_id,t.host,t.last_seen,(SELECT COUNT(*) FROM services s WHERE s.target_id=t.id AND s.state='open'),
                     (SELECT COUNT(*) FROM runs r WHERE r.target_id=t.id),
                     (SELECT COUNT(*) FROM runs r WHERE r.target_id=t.id AND r.status='finding')
-             FROM targets t ORDER BY t.last_seen DESC",
+             FROM targets t ORDER BY t.last_seen DESC, t.id DESC",
         ) {
-            if let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))) {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))) {
                 out.extend(rows.flatten());
             }
         }
         out
     }
 
-    pub fn services_of(&self, tid: i64) -> Vec<SvcRow> {
+    pub fn engagements(&self) -> Vec<EngagementRow> {
+        self.engagement_query("SELECT e.id,e.label,e.created,e.last_touched FROM engagements e ORDER BY e.last_touched DESC, e.id DESC", params![])
+    }
+
+    /// Engagements nobody has touched within the stale window, oldest first.
+    pub fn stale_engagements(&self, now: i64) -> Vec<EngagementRow> {
+        let cutoff = now - crate::engagement::STALE_AFTER_SECS;
+        self.engagement_query("SELECT e.id,e.label,e.created,e.last_touched FROM engagements e WHERE e.last_touched < ?1 ORDER BY e.last_touched ASC, e.id ASC", params![cutoff])
+            .into_iter()
+            .filter(|e| is_stale(e.last_touched, now))
+            .collect()
+    }
+
+    fn engagement_query(&self, sql: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<EngagementRow> {
         let mut out = vec![];
-        if let Ok(mut st) = self.conn.prepare("SELECT port,proto,state,name,product,version FROM services WHERE target_id=?1 ORDER BY port") {
-            if let Ok(rows) = st.query_map(params![tid], |r| {
-                Ok(SvcRow { port: r.get(0)?, proto: r.get(1)?, state: r.get(2)?, name: r.get(3)?, product: r.get(4)?, version: r.get(5)? })
-            }) {
-                out.extend(rows.flatten());
+        if let Ok(mut st) = self.conn.prepare(sql) {
+            if let Ok(rows) = st.query_map(p, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))) {
+                for (id, label, created, last_touched) in rows.flatten() {
+                    let targets: i64 = self.conn.query_row("SELECT COUNT(*) FROM targets WHERE engagement_id=?1", params![id], |r| r.get(0)).unwrap_or(0);
+                    out.push(EngagementRow { id, label, created, last_touched, targets });
+                }
             }
         }
         out
+    }
+
+    /// Removes one engagement and everything hanging off its targets, then compacts the file so
+    /// the space is actually given back. Notes and lessons are not per-engagement and stay.
+    pub fn delete_engagement(&self, id: i64) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(es)?;
+        for table in ["services", "runs", "credentials", "access_levels"] {
+            tx.execute(&format!("DELETE FROM {} WHERE target_id IN (SELECT id FROM targets WHERE engagement_id=?1)", table), params![id]).map_err(es)?;
+        }
+        tx.execute("DELETE FROM targets WHERE engagement_id=?1", params![id]).map_err(es)?;
+        tx.execute("DELETE FROM engagements WHERE id=?1", params![id]).map_err(es)?;
+        tx.commit().map_err(es)?;
+        self.conn.execute_batch("VACUUM").map_err(es)
+    }
+
+    /// Everything one engagement holds, keyed by host so `beskar diff` can compare two of them.
+    pub fn facts(&self, engagement_id: i64) -> Facts {
+        let mut f = Facts::default();
+        let q = |sql: &str| -> Vec<Vec<rusqlite::types::Value>> {
+            let mut out = vec![];
+            if let Ok(mut st) = self.conn.prepare(sql) {
+                let n = st.column_count();
+                if let Ok(rows) = st.query_map(params![engagement_id], |r| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect()) {
+                    out.extend(rows.flatten());
+                }
+            }
+            out
+        };
+        let text = |v: &rusqlite::types::Value| -> String {
+            match v {
+                rusqlite::types::Value::Text(s) => s.clone(),
+                rusqlite::types::Value::Integer(i) => i.to_string(),
+                _ => String::new(),
+            }
+        };
+        let int = |v: &rusqlite::types::Value| -> i64 {
+            match v {
+                rusqlite::types::Value::Integer(i) => *i,
+                _ => 0,
+            }
+        };
+        for row in q("SELECT t.host, t.authorized_at IS NOT NULL FROM targets t WHERE t.engagement_id=?1") {
+            f.targets.insert(text(&row[0]), int(&row[1]) != 0);
+        }
+        for row in q("SELECT t.host, s.port, s.proto, s.name, s.product, s.version FROM services s JOIN targets t ON t.id=s.target_id WHERE t.engagement_id=?1 AND s.state='open'") {
+            let desc = [text(&row[3]), text(&row[4]), text(&row[5])].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+            f.services.insert((text(&row[0]), int(&row[1]), text(&row[2])), desc);
+        }
+        for row in q("SELECT t.host, c.principal, c.kind FROM credentials c JOIN targets t ON t.id=c.target_id WHERE t.engagement_id=?1") {
+            f.credentials.insert((text(&row[0]), text(&row[1]), text(&row[2])));
+        }
+        for row in q("SELECT t.host, a.principal, a.level FROM access_levels a JOIN targets t ON t.id=a.target_id WHERE t.engagement_id=?1") {
+            f.access_levels.insert((text(&row[0]), text(&row[1]), text(&row[2])));
+        }
+        f
     }
 
     /// Latest run of each (port, rule) pair.
@@ -372,24 +569,39 @@ impl Store {
         }
         out
     }
+
+    pub fn services_of(&self, tid: i64) -> Vec<SvcRow> {
+        let mut out = vec![];
+        if let Ok(mut st) = self.conn.prepare("SELECT port,proto,state,name,product,version FROM services WHERE target_id=?1 ORDER BY port") {
+            if let Ok(rows) = st.query_map(params![tid], |r| {
+                Ok(SvcRow { port: r.get(0)?, proto: r.get(1)?, state: r.get(2)?, name: r.get(3)?, product: r.get(4)?, version: r.get(5)? })
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Same schema `open()` would create on disk, so this never touches `BESKAR_HOME`/
-    /// `~/.local/share/beskar`.
+    /// In-memory store with the same init path `open()` takes, so nothing touches `BESKAR_HOME`.
     fn mem_store() -> Store {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        Store { conn }
+        Store::init(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    fn svc(port: u16, name: &str) -> crate::scan::Svc {
+        crate::scan::Svc { port, proto: "tcp".into(), name: name.into(), product: "prod".into(), version: "1.0".into(), extra: String::new(), tunnel: String::new(), scripts: vec![] }
     }
 
     #[test]
     fn credentials_and_access_levels_round_trip() {
         let st = mem_store();
-        let tid = st.target_id("10.10.11.5").unwrap();
+        let eng = st.create_engagement(Some("roundtrip")).unwrap();
+        // 203.0.113.0/24 is documentation space: outside the scope filter, so it persists
+        let tid = st.target_id(eng, "203.0.113.5").unwrap();
 
         // free-text match (secretsdump/phrase style): no single port/run, FactOrigin::default()
         st.upsert_credential(tid, "CORP.LOCAL\\jsmith", "Passw0rd!", "password", "smb-netexec", FactOrigin::default(), "[+] CORP.LOCAL\\jsmith:Passw0rd! (Pwn3d!)");
@@ -425,8 +637,148 @@ mod tests {
         assert_eq!(lvls[0].level, "admin");
 
         // a different target must not see these rows
-        let other = st.target_id("10.10.11.9").unwrap();
+        let other = st.target_id(eng, "203.0.113.9").unwrap();
         assert!(st.credentials_of(other).is_empty());
         assert!(st.access_levels_of(other).is_empty());
+    }
+
+    #[test]
+    fn same_host_in_two_engagements_persists_independently() {
+        let st = mem_store();
+        let a = st.create_engagement(Some("client-a")).unwrap();
+        let b = st.create_engagement(Some("client-b")).unwrap();
+        // 203.0.113.0/24 is documentation space, outside the scope filter
+        let ta = st.target_id(a, "203.0.113.7").unwrap();
+        let tb = st.target_id(b, "203.0.113.7").unwrap();
+        // both are real rows, and they are different rows for the same host string
+        assert_ne!(ta, NO_TARGET);
+        assert_ne!(ta, tb);
+        // re-upserting in the same engagement reuses the row, it does not duplicate it
+        assert_eq!(st.target_id(a, "203.0.113.7").unwrap(), ta);
+
+        st.upsert_service(ta, &svc(8080, "http"), "http", "fp-a");
+        st.upsert_service(tb, &svc(3306, "mysql"), "mysql", "fp-b");
+        st.upsert_credential(ta, "alice", "pw-a", "password", "r", FactOrigin::default(), "");
+        st.upsert_credential(tb, "alice", "pw-b", "password", "r", FactOrigin::default(), "");
+
+        let fa = st.facts(a);
+        let fb = st.facts(b);
+        assert_eq!(fa.services.keys().map(|k| k.1).collect::<Vec<_>>(), vec![8080]);
+        assert_eq!(fb.services.keys().map(|k| k.1).collect::<Vec<_>>(), vec![3306]);
+        assert_eq!(fa.credentials.len(), 1);
+        assert_eq!(fb.credentials.len(), 1);
+        assert_eq!(st.services_of(ta).len(), 1);
+        assert_eq!(st.services_of(tb).len(), 1);
+        assert_eq!(st.engagements().iter().map(|e| e.targets).collect::<Vec<_>>(), vec![1, 1]);
+    }
+
+    #[test]
+    fn a_new_engagement_is_never_merged_with_an_old_one() {
+        // the bug being fixed: re-hunting the same host string in a new engagement must not reuse
+        // the old engagement's row, its history, or its authorization.
+        let st = mem_store();
+        let old = st.create_engagement(None).unwrap();
+        let t_old = st.target_id(old, "homelab-router").unwrap();
+        st.authorize(t_old);
+        st.upsert_service(t_old, &svc(22, "ssh"), "ssh", "fp");
+        let new = st.create_engagement(None).unwrap();
+        let t_new = st.target_id(new, "homelab-router").unwrap();
+        assert_ne!(t_old, t_new);
+        assert!(!st.authorized(t_new), "authorization must not carry across engagements");
+        assert!(st.services_of(t_new).is_empty());
+    }
+
+    #[test]
+    fn scope_excluded_hosts_are_never_written() {
+        let st = mem_store();
+        let eng = st.create_engagement(None).unwrap();
+        assert_eq!(st.target_id(eng, "192.168.1.1").unwrap(), NO_TARGET);
+        assert_eq!(st.target_id(eng, "10.0.0.5").unwrap(), NO_TARGET);
+        assert_eq!(st.target_id(eng, "::1").unwrap(), NO_TARGET);
+        // writers ignore the sentinel instead of creating orphan rows under target_id 0
+        st.upsert_service(NO_TARGET, &svc(80, "http"), "http", "fp");
+        st.upsert_credential(NO_TARGET, "p", "s", "password", "r", FactOrigin::default(), "");
+        st.upsert_access_level(NO_TARGET, "p", "root", "r", FactOrigin::default(), "");
+        assert_eq!(st.insert_run(&RunRec { target_id: NO_TARGET, port: 80, proto: "tcp".into(), rule_id: "r".into(), fingerprint: "f".into(), risk: "safe".into(), cmd: "c".into(), why: "w".into(), status: "info".into(), evidence: "e".into(), exit_code: Some(0), secs: 0.1, output_path: String::new(), started: 1 }), 0);
+        let rows: i64 = st.conn.query_row("SELECT (SELECT COUNT(*) FROM services)+(SELECT COUNT(*) FROM credentials)+(SELECT COUNT(*) FROM access_levels)+(SELECT COUNT(*) FROM runs)", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+        assert_eq!(st.engagements()[0].targets, 0);
+    }
+
+    #[test]
+    fn resume_by_id_or_label_and_reject_ambiguous_labels() {
+        let st = mem_store();
+        let a = st.create_engagement(Some("acme")).unwrap();
+        assert_eq!(st.resolve_engagement(&a.to_string()).unwrap(), a);
+        assert_eq!(st.resolve_engagement("acme").unwrap(), a);
+        assert!(st.resolve_engagement("nope").is_err());
+        assert!(st.resolve_engagement("999").is_err());
+        let _dup = st.create_engagement(Some("acme")).unwrap();
+        let err = st.resolve_engagement("acme").unwrap_err();
+        assert!(err.contains("resume by id"), "got: {}", err);
+    }
+
+    #[test]
+    fn delete_removes_only_that_engagements_rows() {
+        let st = mem_store();
+        let a = st.create_engagement(Some("gone")).unwrap();
+        let b = st.create_engagement(Some("keep")).unwrap();
+        let ta = st.target_id(a, "host-a.example").unwrap();
+        let tb = st.target_id(b, "host-b.example").unwrap();
+        st.upsert_service(ta, &svc(80, "http"), "http", "fp");
+        st.upsert_service(tb, &svc(443, "https"), "https", "fp");
+        st.upsert_credential(ta, "u", "p", "password", "r", FactOrigin::default(), "");
+        st.delete_engagement(a).unwrap();
+        let ids: Vec<i64> = st.engagements().iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![b]);
+        assert!(st.facts(a).targets.is_empty());
+        assert_eq!(st.services_of(tb).len(), 1);
+    }
+
+    #[test]
+    fn stale_engagements_are_found_by_last_touched() {
+        let st = mem_store();
+        let old = st.create_engagement(Some("old")).unwrap();
+        let fresh = st.create_engagement(Some("fresh")).unwrap();
+        let now = crate::ui::now();
+        st.conn.execute("UPDATE engagements SET last_touched=?2 WHERE id=?1", params![old, now - crate::engagement::STALE_AFTER_SECS - 10]).unwrap();
+        st.conn.execute("UPDATE engagements SET last_touched=?2 WHERE id=?1", params![fresh, now]).unwrap();
+        let stale: Vec<i64> = st.stale_engagements(now).iter().map(|e| e.id).collect();
+        assert_eq!(stale, vec![old]);
+    }
+
+    #[test]
+    fn migrates_pre_engagement_store_into_legacy_engagement() {
+        // a store as the previous release wrote it: targets(host UNIQUE), no engagements table
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE targets(id INTEGER PRIMARY KEY, host TEXT UNIQUE NOT NULL, first_seen INTEGER, last_seen INTEGER, authorized_at INTEGER);
+             INSERT INTO targets(id,host,first_seen,last_seen,authorized_at) VALUES(7,'10.1.1.1',100,200,300),(9,'legacy.box',100,150,NULL);
+             CREATE TABLE services(target_id INTEGER, port INTEGER, proto TEXT, state TEXT, name TEXT, canon TEXT, product TEXT, version TEXT, extra TEXT, tunnel TEXT, fingerprint TEXT, scripts TEXT, last_seen INTEGER, PRIMARY KEY(target_id,port,proto));
+             INSERT INTO services(target_id,port,proto,state,name,product,version) VALUES(7,22,'tcp','open','ssh','','');",
+        )
+        .unwrap();
+        let st = Store::init(conn).unwrap();
+
+        // legacy engagement exists and owns both old rows, with their ids unchanged
+        let legacy = st.engagements();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].id, LEGACY_ENGAGEMENT_ID);
+        assert_eq!(legacy[0].label.as_deref(), Some(LEGACY_LABEL));
+        assert_eq!(legacy[0].targets, 2);
+        assert_eq!(st.find_latest_target("10.1.1.1"), Some((LEGACY_ENGAGEMENT_ID, 7)));
+        assert!(st.authorized(7));
+        assert_eq!(st.services_of(7).len(), 1, "services still point at the migrated target id");
+
+        // a new engagement can reuse the host string without colliding with the legacy row
+        let new = st.create_engagement(Some("new")).unwrap();
+        let t_new = st.target_id(new, "legacy.box").unwrap();
+        assert_ne!(t_new, 9);
+        assert!(!st.authorized(t_new));
+
+        // running the migration again is a no-op: same rows, no second legacy engagement
+        migrate_targets(&st.conn).unwrap();
+        assert_eq!(st.engagements().len(), 2);
+        assert_eq!(st.find_latest_target("10.1.1.1"), Some((LEGACY_ENGAGEMENT_ID, 7)));
     }
 }

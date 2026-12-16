@@ -34,6 +34,12 @@ pub struct Opts {
     pub hint_port: Option<u16>,
     pub parallel: usize,
     pub no_chase: bool,
+    /// `--resume <id|label>`: continue this engagement instead of starting a new one.
+    pub resume: Option<String>,
+    /// `--label <text>`: cosmetic name for a new engagement.
+    pub label: Option<String>,
+    /// `--quota-gb <n>`: soft cap on beskar.db size before the retention prompt fires.
+    pub quota_gb: f64,
 }
 
 pub struct Ctx {
@@ -624,7 +630,10 @@ fn execute(c: &mut Ctx, out: &Out, s: &Svc, canon: &str, fp: &str, sp: &StepSpec
         output_path: out_path.display().to_string(),
         started,
     });
-    c.store.bump_lesson(canon, &s.product.to_lowercase(), &sp.rule_id, &status, &c.o.target, &evidence);
+    // lessons record the host string they fired on, so a host the scope filter excluded teaches nothing
+    if c.tid != crate::store::NO_TARGET {
+        c.store.bump_lesson(canon, &s.product.to_lowercase(), &sp.rule_id, &status, &c.o.target, &evidence);
+    }
     record_credential_signals(&c.store, c.tid, &sp.rule_id, s, canon, run_id, &combined);
     if status == "finding" {
         if let Some(r) = &sp.rule {
