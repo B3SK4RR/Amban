@@ -284,10 +284,62 @@ fn hunt(o: Opts) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Clone (or update) wbird's source and build+install it via its own install.sh. No asking here
+/// - the caller has already decided to fetch it. Returns the installed binary's path, or None if
+/// the clone or build failed (already reported to the user).
+pub(crate) fn fetch_wbird() -> Option<PathBuf> {
+    let src = store::data_dir().join("wbird-src");
+    let clone_ok = if src.join(".git").is_dir() {
+        std::process::Command::new("git").args(["-C"]).arg(&src).args(["pull", "--ff-only"]).status()
+    } else {
+        if let Some(parent) = src.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::process::Command::new("git").args(["clone", "--depth", "1", "https://github.com/B3SK4RR/wbird"]).arg(&src).status()
+    };
+    match clone_ok {
+        Ok(s) if s.success() => {}
+        _ => {
+            ui::fail("couldn't fetch wbird - check your network and try again (beskar is fine either way)");
+            return None;
+        }
+    }
+    match std::process::Command::new("./install.sh").current_dir(&src).status() {
+        Ok(s) if s.success() => {}
+        _ => {
+            ui::fail("wbird's install.sh didn't finish cleanly - see its output above");
+            return None;
+        }
+    }
+    tools::forget(); // the cache above remembers wbird as absent; it just got installed
+    match bootstrap::which("wbird") {
+        Some(p) => Some(p),
+        None => {
+            ui::fail("wbird installed, but isn't resolving on PATH yet - open a new shell and run it by hand: wbird");
+            None
+        }
+    }
+}
+
+/// Spawn wbird pointed at this run's fact store, as a normal child process beskar waits on.
+pub(crate) fn launch_wbird(wbird_bin: &Path) {
+    let db = store::data_dir().join("beskar.db");
+    println!();
+    match std::process::Command::new(wbird_bin).arg(&db).status() {
+        Ok(_) => {}
+        Err(e) => ui::fail(&format!("couldn't launch wbird: {}", e)),
+    }
+}
+
 /// At the end of a hunt, offer to hand off to wbird (the COA generator that reads this same
 /// fact store): fetch+build it if it isn't on this box yet, then optionally spawn it pointed
 /// at the db this hunt just wrote to. Only on a real terminal - there's no one to answer the
 /// prompts otherwise, and nothing useful to attach an interactive TUI to.
+///
+/// Used by the `--plain` path. The TUI path asks the same two questions itself, as an in-TUI
+/// popup the instant the hunt reports done (see tui::run) rather than waiting for the operator
+/// to quit first, then calls `fetch_wbird`/`launch_wbird` directly - it doesn't go through this
+/// function, so a question already answered inside the TUI is never asked a second time here.
 fn offer_wbird_handoff(auto_fetch: bool) {
     if !ui::is_tty() {
         return;
@@ -300,36 +352,9 @@ fn offer_wbird_handoff(auto_fetch: bool) {
             if !go {
                 return;
             }
-            let src = store::data_dir().join("wbird-src");
-            let clone_ok = if src.join(".git").is_dir() {
-                std::process::Command::new("git").args(["-C"]).arg(&src).args(["pull", "--ff-only"]).status()
-            } else {
-                if let Some(parent) = src.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::process::Command::new("git").args(["clone", "--depth", "1", "https://github.com/B3SK4RR/wbird"]).arg(&src).status()
-            };
-            match clone_ok {
-                Ok(s) if s.success() => {}
-                _ => {
-                    ui::fail("couldn't fetch wbird - check your network and try again (beskar is fine either way)");
-                    return;
-                }
-            }
-            match std::process::Command::new("./install.sh").current_dir(&src).status() {
-                Ok(s) if s.success() => {}
-                _ => {
-                    ui::fail("wbird's install.sh didn't finish cleanly - see its output above");
-                    return;
-                }
-            }
-            tools::forget(); // the cache above remembers wbird as absent; it just got installed
-            match bootstrap::which("wbird") {
+            match fetch_wbird() {
                 Some(p) => p,
-                None => {
-                    ui::fail("wbird installed, but isn't resolving on PATH yet - open a new shell and run it by hand: wbird");
-                    return;
-                }
+                None => return,
             }
         }
     };
@@ -337,12 +362,7 @@ fn offer_wbird_handoff(auto_fetch: bool) {
     if !ui::ask("continue in wbird now?") {
         return;
     }
-    let db = store::data_dir().join("beskar.db");
-    println!();
-    match std::process::Command::new(&wbird_bin).arg(&db).status() {
-        Ok(_) => {}
-        Err(e) => ui::fail(&format!("couldn't launch wbird: {}", e)),
-    }
+    launch_wbird(&wbird_bin);
 }
 
 fn cmd_show(args: &[String]) -> i32 {
