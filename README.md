@@ -1,4 +1,4 @@
-# beskar
+# Amban
 
 Autonomous recon engine for authorized pentest/CTF work. Give it a host, it sweeps ports, fingerprints services, runs the right tool + flags + wordlist per service, remembers results, and auto-chases leads (subdomain enum, BloodHound) in parallel. Ratatui dashboard, plain-text fallback.
 
