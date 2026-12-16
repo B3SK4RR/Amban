@@ -12,7 +12,27 @@ beskar scan 10.10.11.5
 
 that's it. that's the whole interaction model.
 
-## get it running
+## fresh box? clone it and go
+
+brand new VM, nothing installed, this is the whole ritual start to finish:
+
+```
+sudo apt update && sudo apt install -y build-essential cargo git
+git clone https://github.com/B3SK4RR/Amban.git
+cd Amban
+./install.sh            # builds it, drops `beskar` in /usr/local/bin
+beskar tools -y          # checks the armory, auto-fetches everything missing (apt/cargo/go/pipx, whatever each tool needs)
+```
+
+that last command walks off and grabs rustscan, feroxbuster, nuclei, httpx, all of it — give it a few minutes on a dead-stock box. once it's done:
+
+```
+beskar scan 10.10.11.5
+```
+
+you're live. that's it, nothing else to configure.
+
+## get it running (piece by piece, if you want control over it)
 
 ```
 sudo apt install -y build-essential cargo     # skip this if you're using the prebuilt binary
