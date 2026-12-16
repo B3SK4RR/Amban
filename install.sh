@@ -12,6 +12,40 @@ MIN_MINOR=88
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# --- get root out of the way, once, up front -------------------------------
+# Installing a C toolchain and placing the binary in /usr/local/bin both need
+# root. Asking once here (and keeping the credential alive for the life of
+# this script) beats a password prompt popping up mid-build, or a later step
+# silently failing because the cached sudo timestamp expired.
+SUDO=""
+ensure_sudo() {
+  if [ "$(id -u)" = "0" ]; then
+    return 0
+  fi
+  if ! have sudo; then
+    echo "error: this needs root (installing build tools + the binary in /usr/local/bin)," >&2
+    echo "and sudo isn't on this box. run this script as root instead, or install sudo first." >&2
+    exit 1
+  fi
+  echo "this needs root for a couple of steps (build tools, installing into /usr/local/bin) - asking once now:"
+  sudo -v
+  # Keep the cached credential alive for as long as this script runs, so a
+  # slow cargo build / rustup bootstrap doesn't let it expire before the final
+  # install step. Sleep in 1s increments (not one long 'sleep 60') and
+  # re-check the parent's liveness between each: if we slept a full minute at
+  # a time, this background loop could outlive the script by up to a minute
+  # after exit, since a shell blocked inside 'sleep' doesn't notice it's been
+  # asked to stop until that sleep returns.
+  ( while kill -0 "$$" 2>/dev/null; do
+      sudo -n true 2>/dev/null
+      t=0
+      while [ "$t" -lt 60 ] && kill -0 "$$" 2>/dev/null; do sleep 1; t=$((t + 1)); done
+    done ) >/dev/null 2>&1 &
+  sudo_keepalive_pid=$!
+  trap 'kill "$sudo_keepalive_pid" 2>/dev/null' EXIT
+  SUDO="sudo"
+}
+
 # --- pretty step output ---------------------------------------------------
 # A real terminal gets a spinner and a clean checkmark per step, with the
 # noisy command output (cargo's page of "Compiling ..." lines, apt's output,
@@ -92,14 +126,15 @@ ensure_c_toolchain() {
     return 0
   fi
   if have apt-get; then
-    run_step "installing build-essential" sudo apt-get update -qq
-    run_step "installing build-essential" sudo apt-get install -y build-essential
+    # shellcheck disable=SC2086  # $SUDO is intentionally unquoted: empty when already root
+    run_step "installing build-essential" $SUDO apt-get update -qq
+    run_step "installing build-essential" $SUDO apt-get install -y build-essential
   elif have dnf; then
-    run_step "installing gcc/make" sudo dnf install -y gcc make
+    run_step "installing gcc/make" $SUDO dnf install -y gcc make
   elif have pacman; then
-    run_step "installing base-devel" sudo pacman -Sy --noconfirm base-devel
+    run_step "installing base-devel" $SUDO pacman -Sy --noconfirm base-devel
   elif have apk; then
-    run_step "installing build-base" sudo apk add --no-cache build-base
+    run_step "installing build-base" $SUDO apk add --no-cache build-base
   elif have brew; then
     xcode-select --install 2>/dev/null || true
   else
@@ -117,33 +152,68 @@ ensure_rust() {
   fi
   RUSTUP_JUST_BOOTSTRAPPED=1
   if ! have rustup; then
+    # Download to a file first, then run it, instead of 'curl ... | sh' as one
+    # pipeline - a pipeline's exit status is just the LAST command's, so if
+    # curl fails (network down, DNS blocked, host unreachable) but still feeds
+    # an empty stdin to 'sh -s', that sh exits 0 doing nothing and this step
+    # would wrongly report success, only to fail two lines later on a missing
+    # ~/.cargo/env with a confusing message.
+    rustup_init="$(mktemp)"
     if have curl; then
-      run_step "installing a current Rust toolchain via rustup" sh -c \
-        'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal'
+      run_step "downloading the rustup installer" curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs -o "$rustup_init"
     elif have wget; then
-      run_step "installing a current Rust toolchain via rustup" sh -c \
-        'wget -qO- https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal'
+      run_step "downloading the rustup installer" wget -q https://sh.rustup.rs -O "$rustup_init"
     else
       echo "error: need curl or wget to install rustup - install one of those first" >&2
       exit 1
     fi
+    run_step "installing a current Rust toolchain via rustup" sh "$rustup_init" -y --default-toolchain stable --profile minimal
+    rm -f "$rustup_init"
+  fi
+  if [ ! -f "$HOME/.cargo/env" ]; then
+    echo "error: rustup should have written \$HOME/.cargo/env but it isn't there - the installer ran but something went wrong" >&2
+    exit 1
   fi
   # shellcheck disable=SC1091
   . "$HOME/.cargo/env"
   run_step "selecting the stable toolchain" rustup default stable
 }
 
+# ensure_on_path DIR - if DIR isn't already on $PATH, add it for future
+# shells by appending to whichever shell rc files exist. Doesn't (can't)
+# touch the PATH of this already-running parent shell - see the notice below.
+ensure_on_path() {
+  dir="$1"
+  case ":$PATH:" in
+    *":$dir:"*) return 0 ;;
+  esac
+  line="export PATH=\"$dir:\$PATH\""
+  added=0
+  for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+    [ -f "$rc" ] || continue
+    grep -qF "$dir" "$rc" 2>/dev/null && continue
+    printf '\n# added by install.sh so %s is on PATH\n%s\n' "$dir" "$line" >>"$rc"
+    echo "  added $dir to PATH in $rc (new shells will pick it up automatically)"
+    added=1
+  done
+  [ "$added" = "1" ] || { echo "export PATH=\"$dir:\$PATH\"" >>"$HOME/.profile"; echo "  added $dir to PATH in $HOME/.profile"; }
+}
+
+ensure_sudo
 ensure_c_toolchain
 ensure_rust
 run_step "building beskar (release)" cargo build --release
-run_step "installing to /usr/local/bin/beskar" sudo install -m 0755 target/release/beskar /usr/local/bin/beskar
-echo "installed: $(command -v beskar)"
+# shellcheck disable=SC2086
+run_step "installing to /usr/local/bin/beskar" $SUDO install -m 0755 target/release/beskar /usr/local/bin/beskar
+ensure_on_path /usr/local/bin
+echo "installed: $(command -v beskar || echo /usr/local/bin/beskar)"
 
 if [ "$RUSTUP_JUST_BOOTSTRAPPED" = "1" ]; then
   echo
-  echo "*** this shell's PATH still points at the old cargo/rustc. ***"
-  echo "*** 'beskar tools -y' shells out to plain 'cargo install', which would hit the same"
-  echo "*** too-old-rustc error again in THIS shell. Run one of these before using it:"
-  echo "***   . \"\$HOME/.cargo/env\""
-  echo "*** or just open a new terminal."
+  echo "*** rustup just bootstrapped a new toolchain and already wired it into your shell's"
+  echo "*** rc files for NEW shells - but this already-open shell can't be updated from inside"
+  echo "*** this script (no child process can change a parent shell's environment). If you"
+  echo "*** type 'cargo'/'rustc' directly in THIS shell it'll still find the old one until you"
+  echo "*** run: . \"\$HOME/.cargo/env\"   (or just open a new terminal)."
+  echo "*** beskar itself doesn't need that - it looks in ~/.cargo/bin first regardless."
 fi

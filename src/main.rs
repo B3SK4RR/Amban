@@ -79,6 +79,7 @@ fn main() {
         "scan" | "hunt" => cmd_hunt(&args[1..]),
         _ => cmd_hunt(&args),
     };
+    restore_ownership_if_elevated();
     std::process::exit(code);
 }
 
@@ -151,8 +152,66 @@ fn cmd_hunt(args: &[String]) -> i32 {
     }
 }
 
+/// Re-exec the whole process under `sudo`, once, before any privileged work starts. Most of what a
+/// hunt or tool-fetch actually does (SYN/UDP scans wanting CAP_NET_RAW, apt-get installs) wants
+/// root; asking here beats a scan silently degrading to a slower connect-scan, or an install
+/// failing later on a `sudo -n` call with nothing cached. No-op if we're already root, if there's
+/// no terminal to prompt a password through (scripted/piped run), or if `sudo` isn't installed.
+fn ensure_root(reason: &str) {
+    if scan::is_root() || !ui::is_tty() {
+        return;
+    }
+    if bootstrap::which("sudo").is_none() {
+        ui::warn(&format!("{} wants root and `sudo` isn't on this box — run beskar as root yourself, or install sudo.", reason));
+        return;
+    }
+    ui::info(&format!("{} wants root (raw-socket scans, apt-get installs) — asking for sudo once, up front:", reason));
+    // Pin these before privilege changes: sudo's default env_reset resets $HOME to root's home
+    // (and drops custom vars like BESKAR_HOME) for the command it elevates, which would otherwise
+    // silently move the fact store (and the ~/.cargo/bin lookup tools::locate_bin relies on) out
+    // from under the real user. `--preserve-env=` only works if sudoers policy allows it, so force
+    // it unconditionally by running `env HOME=... BESKAR_HOME=... <beskar>` AS the elevated
+    // command instead of relying on sudo to forward our own inherited env through.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let data_dir = store::data_dir();
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            ui::fail(&format!("can't resolve my own executable path to re-exec as root: {}", e));
+            return;
+        }
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new("sudo")
+        .arg("--preserve-env=PATH")
+        .arg("env")
+        .arg(format!("HOME={}", home))
+        .arg(format!("BESKAR_HOME={}", data_dir.display()))
+        .arg(&exe)
+        .args(&args)
+        .exec(); // replaces this process on success; only returns on failure
+    ui::fail(&format!("could not re-exec as root via sudo: {}", err));
+    eprintln!("  run it yourself: sudo {} {}", exe.display(), args.join(" "));
+    std::process::exit(1);
+}
+
+/// After a self-elevated run, hand the fact store (and anything else under BESKAR_HOME) back to
+/// the real user — `sudo` sets SUDO_UID/SUDO_GID automatically on the child it elevates — so a
+/// later unprivileged `beskar show`/`wbird <db>` can still read and write it without needing root
+/// themselves. No-op (and harmless) if we were never actually elevated via sudo.
+fn restore_ownership_if_elevated() {
+    let (uid, gid) = match (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
+        (Ok(u), Ok(g)) => (u, g),
+        _ => return,
+    };
+    let dir = store::data_dir();
+    let _ = std::process::Command::new("chown").arg("-R").arg(format!("{}:{}", uid, gid)).arg(&dir).status();
+}
+
 /// Everything that needs a plain terminal (prompts for password / authorization) happens before the TUI takes over.
 fn hunt(o: Opts) -> Result<i32, String> {
+    ensure_root(&format!("hunting {}", o.target));
     ui::banner();
     let rs = std::sync::Arc::new(rules::load()?);
     let store = Store::open()?;
@@ -175,15 +234,6 @@ fn hunt(o: Opts) -> Result<i32, String> {
             } else {
                 return Err("no authorization, no hunt. (use --authorized in scripts)".into());
             }
-        }
-    }
-
-    // tool installs from inside the TUI can't type a sudo password, so cache it up front if tools are missing
-    if !scan::is_root() && bootstrap::which("sudo").is_some() && ui::is_tty() {
-        let missing = rs.rules.iter().filter(|r| bootstrap::which(&r.tool).is_none()).count();
-        let sudo_ok = std::process::Command::new("sudo").args(["-n", "true"]).status().map(|s| s.success()).unwrap_or(false);
-        if missing > 0 && !sudo_ok && (o.yes || ui::ask("some rule tools are missing. cache sudo now so I can fetch them mid-hunt?")) {
-            let _ = std::process::Command::new("sudo").arg("-v").status();
         }
     }
 
@@ -463,6 +513,7 @@ fn cmd_tools(args: &[String]) -> i32 {
         ui::win("armory full. nothing to fetch. we are so back.");
         return 0;
     }
+    ensure_root("fetching missing tools");
     let mut boot = bootstrap::Boot::new(yes);
     let out = out::Out::plain(PathBuf::new());
     ui::info(&format!("{} tool(s) missing. say yes per tool and I'll try apt, cargo, go, pipx in that order.", missing.len()));
