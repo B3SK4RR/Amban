@@ -34,6 +34,17 @@ struct SvcState {
     done: bool,
 }
 
+/// Which wbird question is currently up as an in-TUI popup, shown the instant the hunt reports
+/// done rather than waiting for the operator to quit first (see the done-detection block in
+/// `run`). `AskFetch` covers "wbird isn't installed, fetch it?"; `AskContinue` covers "wbird's
+/// already here, continue in it?" - both resolve to a single [Y]/[N] in this popup, with the
+/// actual fetch/launch happening after the TUI tears itself down (see `run`'s tail).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WbirdOffer {
+    AskFetch,
+    AskContinue,
+}
+
 struct App {
     target: String,
     started: Instant,
@@ -57,6 +68,8 @@ struct App {
     quitting: Option<Instant>,
     frame: usize,
     bounty_flash_until: usize,
+    wbird_offer: Option<WbirdOffer>,
+    wbird_offered: bool,
 }
 
 impl App {
@@ -84,6 +97,8 @@ impl App {
             quitting: None,
             frame: 0,
             bounty_flash_until: 0,
+            wbird_offer: None,
+            wbird_offered: false,
         }
     }
 
@@ -219,6 +234,10 @@ pub fn run(rx: Receiver<Ev>, target: &str) -> Option<DoneInfo> {
     let _ = terminal.clear();
     let mut app = App::new(target);
     let mut disconnected = false;
+    // Set the instant the operator accepts the in-TUI wbird popup; acted on after the loop below
+    // breaks and the terminal is torn down, so a cargo build / wbird's own full-screen TUI never
+    // fights this one for the terminal.
+    let mut wbird_decision: Option<WbirdOffer> = None;
     let result = loop {
         // drain engine events
         loop {
@@ -233,6 +252,12 @@ pub fn run(rx: Receiver<Ev>, target: &str) -> Option<DoneInfo> {
         }
         if disconnected && app.done.is_none() {
             app.apply(Ev::Done(DoneInfo { error: Some("engine thread ended unexpectedly".into()), ..Default::default() }));
+        }
+        // The moment the hunt reports done, decide whether to offer wbird - as a popup right
+        // here in the still-open TUI, not something that only appears once the operator quits.
+        if app.done.is_some() && !app.wbird_offered {
+            app.wbird_offered = true;
+            app.wbird_offer = Some(if crate::bootstrap::which("wbird").is_some() { WbirdOffer::AskContinue } else { WbirdOffer::AskFetch });
         }
         app.frame = app.frame.wrapping_add(1);
         let _ = terminal.draw(|f| draw(f, &app));
@@ -305,6 +330,20 @@ pub fn run(rx: Receiver<Ev>, target: &str) -> Option<DoneInfo> {
                     }
                     continue;
                 }
+                if let Some(stage) = app.wbird_offer {
+                    match k.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            app.wbird_offer = None;
+                            wbird_decision = Some(stage);
+                            break app.done.clone();
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                            app.wbird_offer = None;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match k.code {
                     KeyCode::Char('q') | KeyCode::Esc => {
                         if app.done.is_some() {
@@ -333,6 +372,19 @@ pub fn run(rx: Receiver<Ev>, target: &str) -> Option<DoneInfo> {
         }
     };
     ratatui::restore();
+    if let Some(stage) = wbird_decision {
+        // The popup already asked the one relevant question - don't ask it again here. AskFetch
+        // means "yes, fetch it", so the follow-up "continue in wbird now?" still needs asking
+        // (fetching and continuing are two separate decisions); AskContinue means the operator
+        // already answered that exact question, so go straight to launching it.
+        let bin = match stage {
+            WbirdOffer::AskFetch => crate::fetch_wbird().filter(|_| crate::ui::ask("continue in wbird now?")),
+            WbirdOffer::AskContinue => crate::bootstrap::which("wbird"),
+        };
+        if let Some(bin) = bin {
+            crate::launch_wbird(&bin);
+        }
+    }
     result
 }
 
@@ -425,6 +477,28 @@ fn draw(f: &mut Frame, app: &App) {
     }
     if let Some((t, o, sel, _)) = &app.choose {
         draw_choose(f, t, o, *sel, area);
+    }
+    if let Some(stage) = app.wbird_offer {
+        draw_ask(f, &wbird_offer_ask(stage), area);
+    }
+}
+
+fn wbird_offer_ask(stage: WbirdOffer) -> Ask {
+    match stage {
+        WbirdOffer::AskFetch => Ask {
+            kind: AskKind::Install,
+            title: "wbird isn't installed".into(),
+            why: "wbird is the COA planner that reads this hunt's fact store and works out what to try next. fetch and build it now?".into(),
+            cmd: "git clone B3SK4RR/wbird  →  ./install.sh  →  continue in wbird".into(),
+            risk: "safe".into(),
+        },
+        WbirdOffer::AskContinue => Ask {
+            kind: AskKind::Install,
+            title: "continue in wbird?".into(),
+            why: "wbird's on this box already and can pick up right where this hunt left off.".into(),
+            cmd: "wbird <this hunt's fact store>".into(),
+            risk: "safe".into(),
+        },
     }
 }
 
