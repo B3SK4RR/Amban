@@ -35,10 +35,6 @@ pub fn db_bytes() -> u64 {
     ["", "-wal", "-shm"].iter().map(|suffix| std::fs::metadata(format!("{}{}", db.display(), suffix)).map(|m| m.len()).unwrap_or(0)).sum()
 }
 
-/// Target id returned for a host the scope filter excludes. Real rows start at 1, so every
-/// write method treats 0 as "don't persist" and does nothing.
-pub const NO_TARGET: i64 = 0;
-
 /// Pre-engagement rows are folded into this engagement on first run after the upgrade.
 pub const LEGACY_ENGAGEMENT_ID: i64 = 1;
 pub const LEGACY_LABEL: &str = "legacy-pre-engagement-data";
@@ -228,12 +224,9 @@ impl Store {
         }
     }
 
-    /// Upserts the (engagement, host) row. Hosts the scope filter excludes return `NO_TARGET` and
-    /// write nothing: that is the single point where a node becomes a persisted target row.
+    /// Upserts the (engagement, host) row and returns its id. Every host gets a row, in every
+    /// engagement, whatever its address space. The composite key is what keeps engagements apart.
     pub fn target_id(&self, engagement_id: i64, host: &str) -> Result<i64, String> {
-        if crate::scope::excluded(host) {
-            return Ok(NO_TARGET);
-        }
         let now = crate::ui::now();
         self.conn
             .execute(
@@ -265,10 +258,7 @@ impl Store {
     }
 
     pub fn authorize(&self, tid: i64) {
-        if tid == NO_TARGET {
-            return;
-        }
-        let _ = self.conn.execute("UPDATE targets SET authorized_at=?2 WHERE id=?1", params![tid, crate::ui::now()]);
+        let _ =self.conn.execute("UPDATE targets SET authorized_at=?2 WHERE id=?1", params![tid, crate::ui::now()]);
     }
 
     pub fn reset_services(&self, tid: i64) {
@@ -276,9 +266,6 @@ impl Store {
     }
 
     pub fn upsert_service(&self, tid: i64, s: &crate::scan::Svc, canon: &str, fp: &str) {
-        if tid == NO_TARGET {
-            return;
-        }
         let scripts: String = s.scripts.iter().map(|(i, o)| format!("[{}]\n{}", i, o)).collect::<Vec<_>>().join("\n");
         let _ = self.conn.execute(
             "INSERT INTO services(target_id,port,proto,state,name,canon,product,version,extra,tunnel,fingerprint,scripts,last_seen)
@@ -293,10 +280,7 @@ impl Store {
     /// `origin` is best-effort: a free-text match (secretsdump dump, phrase signal) genuinely
     /// has no single port/run to pin, and that's fine — pass `FactOrigin::default()`.
     pub fn upsert_credential(&self, tid: i64, principal: &str, secret: &str, kind: &str, source_rule: &str, origin: FactOrigin, evidence: &str) {
-        if tid == NO_TARGET {
-            return;
-        }
-        let _ = self.conn.execute(
+        let _ =self.conn.execute(
             "INSERT INTO credentials(target_id,principal,secret,kind,source_rule,run_id,port,proto,service,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(target_id,principal,secret) DO UPDATE SET kind=?4,source_rule=?5,run_id=?6,port=?7,proto=?8,service=?9,evidence=?10,last_seen=?11",
             params![tid, principal, secret, kind, source_rule, origin.run_id, origin.port, origin.proto, origin.service, evidence, crate::ui::now()],
@@ -305,10 +289,7 @@ impl Store {
 
     /// Record a confirmed access level (admin, domain_admin, root, system, ...) for a principal.
     pub fn upsert_access_level(&self, tid: i64, principal: &str, level: &str, source_rule: &str, origin: FactOrigin, evidence: &str) {
-        if tid == NO_TARGET {
-            return;
-        }
-        let _ = self.conn.execute(
+        let _ =self.conn.execute(
             "INSERT INTO access_levels(target_id,principal,level,source_rule,run_id,port,proto,service,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(target_id,principal,level) DO UPDATE SET source_rule=?4,run_id=?5,port=?6,proto=?7,service=?8,evidence=?9,last_seen=?10",
             params![tid, principal, level, source_rule, origin.run_id, origin.port, origin.proto, origin.service, evidence, crate::ui::now()],
@@ -350,12 +331,9 @@ impl Store {
             .ok()
     }
 
-    /// Returns the new row's id (0 if the insert itself failed, or the target isn't persisted) so a
-    /// caller can pin a derived credential/access-level fact to the run that produced it, via `FactOrigin`.
+    /// Returns the new row's id (0 if the insert itself failed) so a caller can pin a derived
+    /// credential/access-level fact to the run that produced it, via `FactOrigin`.
     pub fn insert_run(&self, r: &RunRec) -> i64 {
-        if r.target_id == NO_TARGET {
-            return 0;
-        }
         let ok = self.conn.execute(
             "INSERT INTO runs(target_id,port,proto,rule_id,fingerprint,risk,cmd,why,status,evidence,exit_code,secs,output_path,started) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![r.target_id, r.port, r.proto, r.rule_id, r.fingerprint, r.risk, r.cmd, r.why, r.status, r.evidence, r.exit_code, r.secs, r.output_path, r.started],
@@ -600,7 +578,6 @@ mod tests {
     fn credentials_and_access_levels_round_trip() {
         let st = mem_store();
         let eng = st.create_engagement(Some("roundtrip")).unwrap();
-        // 203.0.113.0/24 is documentation space: outside the scope filter, so it persists
         let tid = st.target_id(eng, "203.0.113.5").unwrap();
 
         // free-text match (secretsdump/phrase style): no single port/run, FactOrigin::default()
@@ -647,11 +624,10 @@ mod tests {
         let st = mem_store();
         let a = st.create_engagement(Some("client-a")).unwrap();
         let b = st.create_engagement(Some("client-b")).unwrap();
-        // 203.0.113.0/24 is documentation space, outside the scope filter
         let ta = st.target_id(a, "203.0.113.7").unwrap();
         let tb = st.target_id(b, "203.0.113.7").unwrap();
         // both are real rows, and they are different rows for the same host string
-        assert_ne!(ta, NO_TARGET);
+        assert!(ta > 0);
         assert_ne!(ta, tb);
         // re-upserting in the same engagement reuses the row, it does not duplicate it
         assert_eq!(st.target_id(a, "203.0.113.7").unwrap(), ta);
@@ -689,20 +665,66 @@ mod tests {
     }
 
     #[test]
-    fn scope_excluded_hosts_are_never_written() {
+    fn private_range_hosts_get_real_rows_and_persist() {
+        // no address space is special any more: RFC 1918, loopback and IPv6 ::1 all get a row
         let st = mem_store();
         let eng = st.create_engagement(None).unwrap();
-        assert_eq!(st.target_id(eng, "192.168.1.1").unwrap(), NO_TARGET);
-        assert_eq!(st.target_id(eng, "10.0.0.5").unwrap(), NO_TARGET);
-        assert_eq!(st.target_id(eng, "::1").unwrap(), NO_TARGET);
-        // writers ignore the sentinel instead of creating orphan rows under target_id 0
-        st.upsert_service(NO_TARGET, &svc(80, "http"), "http", "fp");
-        st.upsert_credential(NO_TARGET, "p", "s", "password", "r", FactOrigin::default(), "");
-        st.upsert_access_level(NO_TARGET, "p", "root", "r", FactOrigin::default(), "");
-        assert_eq!(st.insert_run(&RunRec { target_id: NO_TARGET, port: 80, proto: "tcp".into(), rule_id: "r".into(), fingerprint: "f".into(), risk: "safe".into(), cmd: "c".into(), why: "w".into(), status: "info".into(), evidence: "e".into(), exit_code: Some(0), secs: 0.1, output_path: String::new(), started: 1 }), 0);
-        let rows: i64 = st.conn.query_row("SELECT (SELECT COUNT(*) FROM services)+(SELECT COUNT(*) FROM credentials)+(SELECT COUNT(*) FROM access_levels)+(SELECT COUNT(*) FROM runs)", [], |r| r.get(0)).unwrap();
-        assert_eq!(rows, 0);
-        assert_eq!(st.engagements()[0].targets, 0);
+        let hosts = ["192.168.1.1", "127.0.0.1", "10.0.0.5", "::1"];
+        let ids: Vec<i64> = hosts.iter().map(|h| st.target_id(eng, h).unwrap()).collect();
+        assert!(ids.iter().all(|&t| t > 0), "every private-range host must get a real row, got {:?}", ids);
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), hosts.len());
+
+        let tid = ids[0];
+        st.upsert_service(tid, &svc(80, "http"), "http", "fp");
+        st.upsert_credential(tid, "p", "s", "password", "r", FactOrigin::default(), "");
+        st.upsert_access_level(tid, "p", "root", "r", FactOrigin::default(), "");
+        let run = st.insert_run(&RunRec { target_id: tid, port: 80, proto: "tcp".into(), rule_id: "r".into(), fingerprint: "f".into(), risk: "safe".into(), cmd: "c".into(), why: "w".into(), status: "info".into(), evidence: "e".into(), exit_code: Some(0), secs: 0.1, output_path: String::new(), started: 1 });
+        assert!(run > 0);
+        st.authorize(tid);
+        assert!(st.authorized(tid));
+        assert_eq!(st.services_of(tid).len(), 1);
+        assert_eq!(st.credentials_of(tid).len(), 1);
+        assert_eq!(st.access_levels_of(tid).len(), 1);
+        assert_eq!(st.engagements()[0].targets, hosts.len() as i64);
+        // the facts view that `beskar diff` reads sees the private host too
+        assert!(st.facts(eng).targets.contains_key("192.168.1.1"));
+    }
+
+    #[test]
+    fn same_private_host_in_two_engagements_is_independent() {
+        // the real requirement: a private IP seen in one engagement must neither skip nor merge
+        // with the same string in another. Two rows, each with its own history and facts.
+        let st = mem_store();
+        let a = st.create_engagement(Some("client-a")).unwrap();
+        let b = st.create_engagement(Some("client-b")).unwrap();
+        let ta = st.target_id(a, "192.168.1.1").unwrap();
+        let tb = st.target_id(b, "192.168.1.1").unwrap();
+        assert!(ta > 0 && tb > 0);
+        assert_ne!(ta, tb, "same host string in two engagements must be two rows");
+        assert_eq!(st.target_id(a, "192.168.1.1").unwrap(), ta, "re-upsert in the same engagement reuses its row");
+
+        st.upsert_service(ta, &svc(8080, "http"), "http", "fp-a");
+        st.upsert_service(tb, &svc(3306, "mysql"), "mysql", "fp-b");
+        st.authorize(ta);
+        // authorization on one engagement's row does not leak to the other
+        assert!(st.authorized(ta));
+        assert!(!st.authorized(tb));
+        assert!(st.find_target(a, "192.168.1.1") == Some(ta) && st.find_target(b, "192.168.1.1") == Some(tb));
+
+        // each engagement is fully testable and diffable on its own
+        let fa = st.facts(a);
+        let fb = st.facts(b);
+        assert_eq!(fa.services.keys().map(|k| k.1).collect::<Vec<_>>(), vec![8080]);
+        assert_eq!(fb.services.keys().map(|k| k.1).collect::<Vec<_>>(), vec![3306]);
+        assert_eq!(fa.targets.get("192.168.1.1"), Some(&true));
+        assert_eq!(fb.targets.get("192.168.1.1"), Some(&false));
+        assert_eq!(st.services_of(ta).len(), 1);
+        assert_eq!(st.services_of(tb).len(), 1);
+
+        // deleting one engagement leaves the other's copy of the host untouched
+        st.delete_engagement(a).unwrap();
+        assert_eq!(st.find_target(b, "192.168.1.1"), Some(tb));
+        assert_eq!(st.services_of(tb).len(), 1);
     }
 
     #[test]
