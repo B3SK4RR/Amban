@@ -423,10 +423,11 @@ pub fn run(rx: Receiver<Ev>, target: &str, engagement_id: i64, quota_gb: f64) ->
         // The popup already asked the one relevant question - don't ask it again here. AskFetch
         // means "yes, fetch it", so the follow-up "continue in wbird now?" still needs asking
         // (fetching and continuing are two separate decisions); AskContinue means the operator
-        // already answered that exact question, so go straight to launching it.
+        // already answered that exact question, so go straight to pulling the latest build
+        // (never reuse a stale one already on PATH) and launching it.
         let bin = match stage {
             WbirdOffer::AskFetch => crate::fetch_wbird().filter(|_| crate::ui::ask("continue in wbird now?")),
-            WbirdOffer::AskContinue => crate::bootstrap::which("wbird"),
+            WbirdOffer::AskContinue => crate::fetch_wbird(),
         };
         if let Some(bin) = bin {
             crate::launch_wbird(&bin, engagement_id);
@@ -625,8 +626,8 @@ fn wbird_offer_ask(stage: WbirdOffer, engagement_id: i64) -> Ask {
         WbirdOffer::AskContinue => Ask {
             kind: AskKind::Install,
             title: "continue in wbird?".into(),
-            why: "wbird's on this box already and can pick up right where this hunt left off.".into(),
-            cmd: format!("wbird <this hunt's fact store> --engagement {}", engagement_id),
+            why: "wbird's on this box already - pulling the latest build first so it's never stale.".into(),
+            cmd: format!("git -C wbird-src pull --ff-only  →  ./install.sh  →  wbird <this hunt's fact store> --engagement {}", engagement_id),
             risk: "safe".into(),
         },
     }

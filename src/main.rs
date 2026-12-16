@@ -414,19 +414,24 @@ fn offer_wbird_handoff(auto_fetch: bool, engagement_id: i64) {
         return;
     }
 
-    let wbird_bin = match bootstrap::which("wbird") {
-        Some(p) => p,
-        None => {
-            let go = auto_fetch || ui::ask("wbird (COA planner over this fact store) isn't installed. fetch and build it now?");
-            if !go {
-                return;
-            }
-            match fetch_wbird() {
-                Some(p) => p,
-                None => return,
-            }
+    if bootstrap::which("wbird").is_some() {
+        // Already installed - don't trust that it's current. Pull the latest source and
+        // rebuild before handing off, same as a from-scratch install would.
+        let go = auto_fetch || ui::ask("wbird's on this box already - pull the latest build and continue there now?");
+        if !go {
+            return;
         }
-    };
+        if let Some(wbird_bin) = fetch_wbird() {
+            launch_wbird(&wbird_bin, engagement_id);
+        }
+        return;
+    }
+
+    let go = auto_fetch || ui::ask("wbird (COA planner over this fact store) isn't installed. fetch and build it now?");
+    if !go {
+        return;
+    }
+    let Some(wbird_bin) = fetch_wbird() else { return };
 
     if !ui::ask("continue in wbird now?") {
         return;
