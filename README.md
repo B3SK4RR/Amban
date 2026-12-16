@@ -27,12 +27,17 @@ the distro's own `cargo` package is:
 git clone https://github.com/B3SK4RR/Amban.git
 cd Amban
 ./install.sh
-sudo beskar tools -y
+beskar tools -y
 ```
 
 `beskar tools -y` prints the armory once, asks for sudo a single time if
 anything's missing (raw-socket scans and `apt-get` both want root), then
-fetches everything that's missing with a per-tool progress spinner.
+fetches everything that's missing with a per-tool progress spinner. Don't
+prefix it with `sudo` yourself — it elevates itself when it needs to, and
+does so in a way that keeps looking in *your* `~/.cargo/bin` for rustup-
+managed tools. Running it as `sudo beskar tools -y` instead skips that and
+makes beskar search root's home directory, where nothing's installed, so
+cargo-based tools wrongly show "no install route on this box".
 
 ## Use
 
