@@ -1,11 +1,13 @@
 mod bootstrap;
 mod diagnose;
+mod engagement;
 mod engine;
 mod exec;
 mod llm;
 mod out;
 mod rules;
 mod scan;
+mod scope;
 mod store;
 mod target;
 mod panes;
@@ -15,7 +17,7 @@ mod ui;
 
 use engine::{Ctx, Opts};
 use std::path::{Path, PathBuf};
-use store::Store;
+use store::{Store, NO_TARGET};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -24,7 +26,9 @@ fn help() {
     println!("  {}", ui::gold("USAGE"));
     println!("    beskar <target> [flags]       hunt a single host (IPv4/IPv6/hostname) in the live interface");
     println!("    beskar show <target>          dossier from the fact store");
-    println!("    beskar history                every target on record");
+    println!("    beskar history                every target on record, across engagements");
+    println!("    beskar engagements            list engagements (id, label, created, last touched, targets)");
+    println!("    beskar diff <a> <b>           what changed between two engagements (ids or labels, you pick both)");
     println!("    beskar lessons                what the experience library has learned");
     println!("    beskar teach <match> <note>   teach it something, e.g. teach 'openssh 7.2' 'user enum CVE-2018-15473'");
     println!("    beskar rules [--tag web]      list rules, risk and whether the tool is installed");
@@ -40,6 +44,9 @@ fn help() {
     println!("    --force         ignore the fact store and redo finished steps");
     println!("    --yes           auto-approve tool installs (apt-get). does NOT lift any risk gate");
     println!("    --authorized    confirm you have permission to test this target (recorded)");
+    println!("    --resume <id|label>  continue an existing engagement instead of starting a new one");
+    println!("    --label <text>  name a new engagement (cosmetic)");
+    println!("    --quota-gb <n>  fact-store size cap before the retention prompt fires (default 10)");
     println!("    --no-llm        never consult the LLM fallback");
     println!("    --plain         no TUI, plain text output (automatic when not on a terminal)");
     println!();
@@ -72,6 +79,8 @@ fn main() {
         }
         "show" => cmd_show(&args[1..]),
         "history" => cmd_history(),
+        "engagements" => cmd_engagements(),
+        "diff" => cmd_diff(&args[1..]),
         "lessons" => cmd_lessons(),
         "teach" => cmd_teach(&args[1..]),
         "rules" => cmd_rules(&args[1..]),
@@ -84,11 +93,24 @@ fn main() {
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts::default();
+    let mut o = Opts { quota_gb: engagement::DEFAULT_QUOTA_GB, ..Opts::default() };
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
+            "--resume" => {
+                i += 1;
+                o.resume = Some(args.get(i).ok_or("--resume needs an engagement id or label")?.clone());
+            }
+            "--label" => {
+                i += 1;
+                o.label = Some(args.get(i).ok_or("--label needs a name")?.clone());
+            }
+            "--quota-gb" => {
+                i += 1;
+                let v = args.get(i).ok_or("--quota-gb needs a number of GB")?;
+                o.quota_gb = v.parse::<f64>().ok().filter(|g| *g > 0.0).ok_or(format!("--quota-gb wants a positive number, got `{}`", v))?;
+            }
             "--quick" => o.quick = true,
             "--udp" => o.udp = true,
             "--noisy" => o.noisy = true,
@@ -211,6 +233,9 @@ fn restore_ownership_if_elevated() {
 
 /// Everything that needs a plain terminal (prompts for password / authorization) happens before the TUI takes over.
 fn hunt(o: Opts) -> Result<i32, String> {
+    if o.resume.is_some() && o.label.is_some() {
+        return Err("--label names a brand-new engagement, so it can't go with --resume".into());
+    }
     ensure_root(&format!("hunting {}", o.target));
     ui::banner();
     let rs = std::sync::Arc::new(rules::load()?);
@@ -222,19 +247,35 @@ fn hunt(o: Opts) -> Result<i32, String> {
         return Err("no nmap, no hunt. install it and run again".into());
     }
 
-    let tid = store.target_id(&o.target)?;
-    if !store.authorized(tid) {
-        if o.authorized {
-            store.authorize(tid);
-        } else {
-            ui::warn(&format!("target {} has no authorization on record.", ui::bold(&o.target)));
-            ui::info("the creed: only hunt what you own or have written permission to test.");
-            if ui::ask_exact(&format!("type 'yes' if you are authorized to test {}:", o.target), "yes") {
-                store.authorize(tid);
-            } else {
-                return Err("no authorization, no hunt. (use --authorized in scripts)".into());
-            }
+    // Authorization is settled before anything is written, so a declined prompt leaves no row behind.
+    // On --resume it is whatever this engagement already recorded for the host.
+    let resumed = match &o.resume {
+        Some(sel) => Some(store.resolve_engagement(sel)?),
+        None => None,
+    };
+    let already = resumed.and_then(|eng| store.find_target(eng, &o.target)).map(|t| store.authorized(t)).unwrap_or(false);
+    if !already && !o.authorized {
+        ui::warn(&format!("target {} has no authorization on record.", ui::bold(&o.target)));
+        ui::info("the creed: only hunt what you own or have written permission to test.");
+        if !ui::ask_exact(&format!("type 'yes' if you are authorized to test {}:", o.target), "yes") {
+            return Err("no authorization, no hunt. (use --authorized in scripts)".into());
         }
+    }
+
+    // --resume continues an engagement; anything else starts a brand-new row, never a reused one.
+    let eng = match resumed {
+        Some(id) => id,
+        None => store.create_engagement(o.label.as_deref())?,
+    };
+    store.touch_engagement(eng);
+    let tid = store.target_id(eng, &o.target)?;
+    if tid == NO_TARGET {
+        ui::warn(&format!(
+            "{} is loopback, private or link-local (or resolves there), so the scope filter keeps it out of the fact store. the hunt still runs; nothing about it is saved.",
+            ui::bold(&o.target)
+        ));
+    } else {
+        store.authorize(tid);
     }
 
     let started = ui::now();
@@ -248,7 +289,8 @@ fn hunt(o: Opts) -> Result<i32, String> {
     if o.plain {
         let out = out::Out::plain(loot);
         engine::run(&mut ctx, &out);
-        offer_wbird_handoff(o.yes);
+        offer_wbird_handoff(o.yes, eng);
+        plain_quota_note(o.quota_gb);
         return Ok(0);
     }
 
@@ -256,12 +298,13 @@ fn hunt(o: Opts) -> Result<i32, String> {
     let handle = std::thread::spawn(move || {
         engine::run(&mut ctx, &out);
     });
-    let done = tui::run(rx, &target);
+    let done = tui::run(rx, &target, eng, o.quota_gb);
     out::cancel();
     let _ = handle.join();
 
     // after the interface closes, leave a plain summary in the scrollback
     println!();
+    let finished = done.is_some();
     match done {
         Some(d) => {
             println!("  {} {}", ui::gold("◆ BESKAR"), ui::bold(&target));
@@ -280,8 +323,32 @@ fn hunt(o: Opts) -> Result<i32, String> {
         None => ui::meh("stood down before the hunt reported back. what ran is in the fact store (beskar show)."),
     }
     println!();
-    offer_wbird_handoff(o.yes);
+    // A finished hunt was already offered wbird in-TUI (see tui::run), so only a stood-down hunt is asked here.
+    if !finished {
+        offer_wbird_handoff(o.yes, eng);
+    }
     Ok(0)
+}
+
+/// Plain-text runs have no popup, so the quota check just says what it found. Nothing is deleted.
+fn plain_quota_note(quota_gb: f64) {
+    let used = store::db_bytes();
+    if engagement::over_threshold(used, engagement::quota_bytes(quota_gb)) {
+        ui::warn(&format!(
+            "beskar.db is {} — past 75% of the {} GB quota. `beskar engagements` lists what's stored; nothing is deleted without you saying so.",
+            fmt_bytes(used),
+            quota_gb
+        ));
+    }
+}
+
+fn fmt_bytes(b: u64) -> String {
+    let gib = b as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 1.0 {
+        format!("{:.2} GB", gib)
+    } else {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// Clone (or update) wbird's source and build+install it via its own install.sh. No asking here
@@ -321,11 +388,13 @@ pub(crate) fn fetch_wbird() -> Option<PathBuf> {
     }
 }
 
-/// Spawn wbird pointed at this run's fact store, as a normal child process beskar waits on.
-pub(crate) fn launch_wbird(wbird_bin: &Path) {
-    let db = store::data_dir().join("beskar.db");
+/// Spawn wbird pointed at this run's fact store and the engagement it just hunted, as a normal
+/// child process beskar waits on. `--engagement` keeps wbird on that exact engagement rather than
+/// guessing "newest".
+pub(crate) fn launch_wbird(wbird_bin: &Path, engagement_id: i64) {
+    let db = store::db_path();
     println!();
-    match std::process::Command::new(wbird_bin).arg(&db).status() {
+    match std::process::Command::new(wbird_bin).arg(&db).arg("--engagement").arg(engagement_id.to_string()).status() {
         Ok(_) => {}
         Err(e) => ui::fail(&format!("couldn't launch wbird: {}", e)),
     }
@@ -340,7 +409,7 @@ pub(crate) fn launch_wbird(wbird_bin: &Path) {
 /// popup the instant the hunt reports done (see tui::run) rather than waiting for the operator
 /// to quit first, then calls `fetch_wbird`/`launch_wbird` directly - it doesn't go through this
 /// function, so a question already answered inside the TUI is never asked a second time here.
-fn offer_wbird_handoff(auto_fetch: bool) {
+fn offer_wbird_handoff(auto_fetch: bool, engagement_id: i64) {
     if !ui::is_tty() {
         return;
     }
@@ -362,7 +431,7 @@ fn offer_wbird_handoff(auto_fetch: bool) {
     if !ui::ask("continue in wbird now?") {
         return;
     }
-    launch_wbird(&wbird_bin);
+    launch_wbird(&wbird_bin, engagement_id);
 }
 
 fn cmd_show(args: &[String]) -> i32 {
@@ -377,8 +446,9 @@ fn cmd_show(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match store.find_target(t) {
-        Some(tid) => {
+    match store.find_latest_target(t) {
+        Some((eng, tid)) => {
+            println!("  {} {}", ui::dim("engagement"), ui::bold(&eng_name(&store, eng)));
             println!("{}", engine::render_dossier(&store, tid, t));
             0
         }
@@ -387,6 +457,71 @@ fn cmd_show(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// `#3 acme-q3`, or just `#3` when the engagement has no label.
+fn eng_name(store: &Store, id: i64) -> String {
+    match store.engagements().into_iter().find(|e| e.id == id).and_then(|e| e.label) {
+        Some(l) => format!("#{} {}", id, l),
+        None => format!("#{}", id),
+    }
+}
+
+fn cmd_engagements() -> i32 {
+    let store = match Store::open() {
+        Ok(s) => s,
+        Err(e) => {
+            ui::fail(&e);
+            return 1;
+        }
+    };
+    let rows = store.engagements();
+    if rows.is_empty() {
+        ui::meh("no engagements yet. the first hunt starts one.");
+    } else {
+        println!("  {:<6} {:<28} {:<17} {:<17} {:>7}", ui::bold("id"), "label", "created", "last touched", "targets");
+        for e in &rows {
+            println!(
+                "  {:<6} {:<28} {:<17} {:<17} {:>7}",
+                format!("#{}", e.id),
+                ui::trunc(e.label.as_deref().unwrap_or("-"), 28),
+                ui::fmt_ts(e.created),
+                ui::fmt_ts(e.last_touched),
+                e.targets
+            );
+        }
+    }
+    let used = store::db_bytes();
+    println!("  {}", ui::dim(&format!("store {} of {} GB quota", fmt_bytes(used), engagement::DEFAULT_QUOTA_GB)));
+    if engagement::over_threshold(used, engagement::quota_bytes(engagement::DEFAULT_QUOTA_GB)) {
+        ui::warn("past 75% of the default quota. hunts offer to clear engagements older than 3 months, one pick at a time.");
+    }
+    0
+}
+
+fn cmd_diff(args: &[String]) -> i32 {
+    let [a, b] = args else {
+        ui::fail("usage: beskar diff <engagement_a> <engagement_b>   (ids or labels, from `beskar engagements`)");
+        return 2;
+    };
+    let store = match Store::open() {
+        Ok(s) => s,
+        Err(e) => {
+            ui::fail(&e);
+            return 1;
+        }
+    };
+    let resolved = (store.resolve_engagement(a), store.resolve_engagement(b));
+    let (ea, eb) = match resolved {
+        (Ok(x), Ok(y)) => (x, y),
+        (Err(e), _) | (_, Err(e)) => {
+            ui::fail(&e);
+            return 1;
+        }
+    };
+    let d = engagement::diff(&store.facts(ea), &store.facts(eb));
+    print!("{}", d.render(&eng_name(&store, ea), &eng_name(&store, eb)));
+    0
 }
 
 fn cmd_history() -> i32 {
@@ -402,9 +537,9 @@ fn cmd_history() -> i32 {
         ui::meh("empty ledger. go hunt something.");
         return 0;
     }
-    println!("  {:<28} {:<17} {:>5} {:>5} {:>8}", ui::bold("target"), "last hunt", "svcs", "runs", "bounties");
-    for (host, last, svcs, runs, finds) in t {
-        println!("  {:<28} {:<17} {:>5} {:>5} {:>8}", host, ui::fmt_ts(last), svcs, runs, ui::gold(&finds.to_string()));
+    println!("  {:<6} {:<28} {:<17} {:>5} {:>5} {:>8}", ui::bold("eng"), ui::bold("target"), "last hunt", "svcs", "runs", "bounties");
+    for (eng, host, last, svcs, runs, finds) in t {
+        println!("  {:<6} {:<28} {:<17} {:>5} {:>5} {:>8}", format!("#{}", eng), host, ui::fmt_ts(last), svcs, runs, ui::gold(&finds.to_string()));
     }
     0
 }

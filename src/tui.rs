@@ -1,4 +1,6 @@
+use crate::engagement;
 use crate::out::*;
+use crate::store::{EngagementRow, Store};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -45,6 +47,17 @@ enum WbirdOffer {
     AskContinue,
 }
 
+/// The store-quota popup, raised once a hunt is done and beskar.db is past 75% of its quota.
+/// `Offer` asks whether to review; `Pick(i)` lists the stale engagements (index into
+/// `App::retention_stale`); `Confirm(i)` asks about deleting that one. Nothing is removed except
+/// on a `Confirm` answered with Y.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RetentionStep {
+    Offer,
+    Pick(usize),
+    Confirm(usize),
+}
+
 struct App {
     target: String,
     started: Instant,
@@ -70,10 +83,16 @@ struct App {
     bounty_flash_until: usize,
     wbird_offer: Option<WbirdOffer>,
     wbird_offered: bool,
+    /// The engagement this hunt wrote to; handed to wbird as `--engagement <id>`.
+    engagement_id: i64,
+    retention_checked: bool,
+    retention: Option<RetentionStep>,
+    retention_stale: Vec<EngagementRow>,
+    retention_note: String,
 }
 
 impl App {
-    fn new(target: &str) -> App {
+    fn new(target: &str, engagement_id: i64) -> App {
         App {
             target: target.to_string(),
             started: Instant::now(),
@@ -99,6 +118,11 @@ impl App {
             bounty_flash_until: 0,
             wbird_offer: None,
             wbird_offered: false,
+            engagement_id,
+            retention_checked: false,
+            retention: None,
+            retention_stale: vec![],
+            retention_note: String::new(),
         }
     }
 
@@ -229,10 +253,11 @@ impl App {
 }
 
 /// Runs the interface until the operator leaves. Returns the final DoneInfo if the hunt finished.
-pub fn run(rx: Receiver<Ev>, target: &str) -> Option<DoneInfo> {
+/// `engagement_id` is the engagement this hunt wrote to; `quota_gb` is the store's soft cap.
+pub fn run(rx: Receiver<Ev>, target: &str, engagement_id: i64, quota_gb: f64) -> Option<DoneInfo> {
     let mut terminal = ratatui::init();
     let _ = terminal.clear();
-    let mut app = App::new(target);
+    let mut app = App::new(target, engagement_id);
     let mut disconnected = false;
     // Set the instant the operator accepts the in-TUI wbird popup; acted on after the loop below
     // breaks and the terminal is torn down, so a cargo build / wbird's own full-screen TUI never
@@ -253,9 +278,27 @@ pub fn run(rx: Receiver<Ev>, target: &str) -> Option<DoneInfo> {
         if disconnected && app.done.is_none() {
             app.apply(Ev::Done(DoneInfo { error: Some("engine thread ended unexpectedly".into()), ..Default::default() }));
         }
+        // The moment the hunt reports done, check the store against its quota. Once per run: if the
+        // store is over 75% and there are engagements stale enough to offer, raise the retention popup.
+        if app.done.is_some() && !app.retention_checked {
+            app.retention_checked = true;
+            if let Ok(store) = Store::open() {
+                let used = crate::store::db_bytes();
+                let quota = engagement::quota_bytes(quota_gb);
+                if engagement::over_threshold(used, quota) {
+                    let stale = store.stale_engagements(crate::ui::now());
+                    if !stale.is_empty() {
+                        app.retention_note = format!("beskar.db is {} of its {} GB quota", crate::fmt_bytes(used), quota_gb);
+                        app.retention_stale = stale;
+                        app.retention = Some(RetentionStep::Offer);
+                    }
+                }
+            }
+        }
         // The moment the hunt reports done, decide whether to offer wbird - as a popup right
         // here in the still-open TUI, not something that only appears once the operator quits.
-        if app.done.is_some() && !app.wbird_offered {
+        // It waits until any retention popup is dealt with, so the two never sit on screen together.
+        if app.done.is_some() && !app.wbird_offered && app.retention.is_none() {
             app.wbird_offered = true;
             app.wbird_offer = Some(if crate::bootstrap::which("wbird").is_some() { WbirdOffer::AskContinue } else { WbirdOffer::AskFetch });
         }
@@ -330,6 +373,10 @@ pub fn run(rx: Receiver<Ev>, target: &str) -> Option<DoneInfo> {
                     }
                     continue;
                 }
+                if let Some(step) = app.retention {
+                    handle_retention_key(&mut app, step, k.code);
+                    continue;
+                }
                 if let Some(stage) = app.wbird_offer {
                     match k.code {
                         KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -382,7 +429,7 @@ pub fn run(rx: Receiver<Ev>, target: &str) -> Option<DoneInfo> {
             WbirdOffer::AskContinue => crate::bootstrap::which("wbird"),
         };
         if let Some(bin) = bin {
-            crate::launch_wbird(&bin);
+            crate::launch_wbird(&bin, engagement_id);
         }
     }
     result
@@ -406,6 +453,75 @@ fn begin_quit(app: &mut App) {
     if let Some(c) = app.choose.take() {
         let _ = c.3.send(None);
     }
+}
+
+/// Keys for the retention popup. A delete happens only on Y at the `Confirm` step; every other key
+/// backs out without touching the store.
+fn handle_retention_key(app: &mut App, step: RetentionStep, code: KeyCode) {
+    let n = app.retention_stale.len();
+    match step {
+        RetentionStep::Offer => match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => app.retention = Some(RetentionStep::Pick(0)),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.retention = None,
+            _ => {}
+        },
+        RetentionStep::Pick(sel) => match code {
+            KeyCode::Up | KeyCode::Char('k') => app.retention = Some(RetentionStep::Pick(sel.saturating_sub(1))),
+            KeyCode::Down | KeyCode::Char('j') => app.retention = Some(RetentionStep::Pick((sel + 1).min(n.saturating_sub(1)))),
+            KeyCode::Enter => app.retention = Some(RetentionStep::Confirm(sel)),
+            KeyCode::Char(ch) if ch.is_ascii_digit() && ch != '0' && (ch as usize - '0' as usize) <= n => {
+                app.retention = Some(RetentionStep::Confirm(ch as usize - '0' as usize - 1));
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app.retention = None,
+            _ => {}
+        },
+        RetentionStep::Confirm(i) => match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if i < n {
+                    let e = app.retention_stale.remove(i);
+                    let label = e.label.clone().unwrap_or_else(|| "-".into());
+                    match Store::open().and_then(|s| s.delete_engagement(e.id)) {
+                        Ok(()) => app.log.push((Kind::Win, 0, format!("deleted engagement #{} {}", e.id, label))),
+                        Err(err) => app.log.push((Kind::Fail, 0, format!("couldn't delete engagement #{}: {}", e.id, err))),
+                    }
+                }
+                app.retention = if app.retention_stale.is_empty() { None } else { Some(RetentionStep::Pick(i.min(app.retention_stale.len() - 1))) };
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.retention = Some(RetentionStep::Pick(i.min(n.saturating_sub(1)))),
+            _ => {}
+        },
+    }
+}
+
+fn retention_offer_ask(note: &str, n: usize) -> Ask {
+    Ask {
+        kind: AskKind::Retention,
+        title: format!("{} · {} engagement(s) untouched for 3+ months", note, n),
+        why: "review them and pick any to delete. nothing is removed unless you pick one and confirm it.".into(),
+        cmd: "beskar engagements".into(),
+        risk: "safe".into(),
+    }
+}
+
+fn retention_delete_ask(e: &EngagementRow) -> Ask {
+    Ask {
+        kind: AskKind::RetentionDelete,
+        title: format!("delete engagement #{} \"{}\"?", e.id, e.label.as_deref().unwrap_or("-")),
+        why: format!(
+            "last touched {} · {} target(s). removes its targets, services, runs, credentials and access levels. notes and lessons stay. can't be undone.",
+            crate::ui::fmt_ts(e.last_touched),
+            e.targets
+        ),
+        cmd: format!("DELETE engagement {} then VACUUM", e.id),
+        risk: "safe".into(),
+    }
+}
+
+fn stale_option(e: &EngagementRow) -> (String, String) {
+    (
+        format!("#{} {}", e.id, e.label.as_deref().unwrap_or("-")),
+        format!("last touched {} · {} target(s)", crate::ui::fmt_ts(e.last_touched), e.targets),
+    )
 }
 
 fn status_cell(r: &RuleEv, frame: usize) -> (String, Style) {
@@ -478,12 +594,26 @@ fn draw(f: &mut Frame, app: &App) {
     if let Some((t, o, sel, _)) = &app.choose {
         draw_choose(f, t, o, *sel, area);
     }
+    if let Some(step) = app.retention {
+        match step {
+            RetentionStep::Offer => draw_ask(f, &retention_offer_ask(&app.retention_note, app.retention_stale.len()), area),
+            RetentionStep::Pick(sel) => {
+                let opts: Vec<(String, String)> = app.retention_stale.iter().map(stale_option).collect();
+                draw_choose(f, "STORE QUOTA · pick an engagement to clear (Esc keeps them all)", &opts, sel, area);
+            }
+            RetentionStep::Confirm(i) => {
+                if let Some(e) = app.retention_stale.get(i) {
+                    draw_ask(f, &retention_delete_ask(e), area);
+                }
+            }
+        }
+    }
     if let Some(stage) = app.wbird_offer {
-        draw_ask(f, &wbird_offer_ask(stage), area);
+        draw_ask(f, &wbird_offer_ask(stage, app.engagement_id), area);
     }
 }
 
-fn wbird_offer_ask(stage: WbirdOffer) -> Ask {
+fn wbird_offer_ask(stage: WbirdOffer, engagement_id: i64) -> Ask {
     match stage {
         WbirdOffer::AskFetch => Ask {
             kind: AskKind::Install,
@@ -496,7 +626,7 @@ fn wbird_offer_ask(stage: WbirdOffer) -> Ask {
             kind: AskKind::Install,
             title: "continue in wbird?".into(),
             why: "wbird's on this box already and can pick up right where this hunt left off.".into(),
-            cmd: "wbird <this hunt's fact store>".into(),
+            cmd: format!("wbird <this hunt's fact store> --engagement {}", engagement_id),
             risk: "safe".into(),
         },
     }
@@ -702,6 +832,8 @@ fn draw_ask(f: &mut Frame, a: &Ask, area: Rect) {
         AskKind::Noisy => ("◌ LOUD ONE · it'll show up in their logs", ORANGE, "noisy"),
         AskKind::Install => ("⬇ TOOL RUN · fetch what's missing", GOLD, "install"),
         AskKind::Fix => ("✚ AUTO-FIX · read the failure, found a patch", GREEN, "fix"),
+        AskKind::Retention => ("▣ STORE QUOTA · clear old engagements?", STEEL, "retention"),
+        AskKind::RetentionDelete => ("✖ DELETE ENGAGEMENT · permanent", RED, "delete"),
     };
     let w = (area.width as f32 * 0.74) as u16;
     let w = w.clamp(40.min(area.width), area.width);
@@ -711,6 +843,8 @@ fn draw_ask(f: &mut Frame, a: &Ask, area: Rect) {
     let keys = match a.kind {
         AskKind::Noisy => "  [Y] fire it    [N] pass    [A] yes to every loud one this hunt",
         AskKind::Fix => "  [Y] apply + retry    [N] leave it broken",
+        AskKind::Retention => "  [Y] review them    [N] keep everything",
+        AskKind::RetentionDelete => "  [Y] delete it    [N] keep it",
         _ => "  [Y] fire it    [N] pass",
     };
     let mut lines = vec![
