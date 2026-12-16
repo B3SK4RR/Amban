@@ -1,0 +1,432 @@
+# beskar built-in rules. Override or add your own in ~/.config/beskar/rules.d/*.toml
+# risk: safe = auto-runs | noisy = asks unless --noisy | intrusive = always behind the manual gate
+# Every HTTP probe carries the B3SK4R marker in its User-Agent.
+
+[wordlists]
+web_dirs  = ["/usr/share/seclists/Discovery/Web-Content/raft-medium-directories.txt", "/usr/share/seclists/Discovery/Web-Content/common.txt", "/usr/share/wordlists/dirb/common.txt", "/usr/share/dirb/wordlists/common.txt"]
+users     = ["/usr/share/seclists/Usernames/top-usernames-shortlist.txt", "/usr/share/wordlists/metasploit/unix_users.txt"]
+passwords = ["/usr/share/seclists/Passwords/Common-Credentials/10k-most-common.txt", "/usr/share/wordlists/rockyou.txt"]
+
+# ---------- web ----------
+[[rule]]
+id = "http-headers"
+tags = ["web", "fingerprint"]
+service = ["http", "https"]
+risk = "safe"
+tool = "curl"
+cmd = 'curl -sS -k -I -L -m 15 -A B3SK4R {scheme}://{host}:{port}/'
+timeout = 30
+why = "Server banner, redirects, cookies and security headers"
+
+[[rule]]
+id = "http-robots"
+tags = ["web", "content"]
+service = ["http", "https"]
+risk = "safe"
+tool = "curl"
+cmd = 'curl -sS -k -m 15 -A B3SK4R {scheme}://{host}:{port}/robots.txt'
+signals = ["Disallow:", "Allow:", "Sitemap:"]
+timeout = 30
+why = "robots.txt often points straight at the juicy paths"
+next = "open each Disallow path in a browser, then feed them to content discovery"
+
+[[rule]]
+id = "http-whatweb"
+tags = ["web", "fingerprint"]
+service = ["http", "https"]
+risk = "safe"
+tool = "whatweb"
+cmd = 'whatweb -a 3 --no-errors -U B3SK4R {scheme}://{host}:{port}'
+timeout = 120
+why = "Identify CMS, frameworks and libraries so the next steps can be specific"
+
+[[rule]]
+id = "https-sslscan"
+tags = ["web", "tls"]
+service = ["https"]
+risk = "safe"
+tool = "sslscan"
+cmd = 'sslscan --no-colour {host}:{port}'
+signals = ["SSLv2   enabled", "SSLv3   enabled", "TLSv1.0   enabled", "TLSv1.1   enabled"]
+timeout = 120
+why = "Deprecated protocols and weak ciphers"
+
+[[rule]]
+id = "http-nikto"
+tags = ["web", "vuln"]
+service = ["http", "https"]
+risk = "noisy"
+tool = "nikto"
+cmd = 'nikto -h {scheme}://{host}:{port} -nointeractive -maxtime 240s'
+ok_exit = [0, 1]
+timeout = 300
+why = "Classic web server misconfig and known-file checks (loud in logs)"
+
+[[rule]]
+id = "http-feroxbuster"
+tags = ["web", "content", "brute"]
+service = ["http", "https"]
+risk = "noisy"
+tool = "feroxbuster"
+cmd = 'feroxbuster -u {scheme}://{host}:{port} -w {wl:web_dirs} -a B3SK4R -k -t 20 --depth 2 --no-state -q --time-limit 4m'
+timeout = 300
+why = "Content discovery with the recommended directory wordlist"
+
+[[rule]]
+id = "http-nuclei"
+tags = ["web", "vuln"]
+service = ["http", "https"]
+risk = "noisy"
+tool = "nuclei"
+cmd = 'nuclei -u {scheme}://{host}:{port} -as -severity medium,high,critical -H "User-Agent: B3SK4R" -silent -timeout 10'
+signals = ["[critical]", "[high]", "[medium]"]
+timeout = 600
+why = "Template scan picked automatically from detected technology"
+
+# ---------- ssh ----------
+[[rule]]
+id = "ssh-audit"
+tags = ["ssh", "crypto"]
+service = ["ssh"]
+risk = "safe"
+tool = "ssh-audit"
+cmd = 'ssh-audit -p {port} {host}'
+ok_exit = [0, 1, 2, 3]
+signals = ["(fail)"]
+timeout = 60
+why = "Weak key exchange, ciphers, MACs and known-bad versions"
+
+[[rule]]
+id = "ssh-auth-methods"
+tags = ["ssh", "auth"]
+service = ["ssh"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script ssh-auth-methods {host}'
+timeout = 60
+why = "Does it allow password auth at all? Decides whether guessing is even worth it"
+
+[[rule]]
+id = "ssh-hydra"
+tags = ["ssh", "brute"]
+service = ["ssh"]
+risk = "intrusive"
+tool = "hydra"
+cmd = 'hydra -L {wl:users} -P {wl:passwords} -t 4 -f -s {port} ssh://{host}'
+signals = ["login:"]
+fail_is_negative = true
+timeout = 900
+why = "Credential guessing. Can lock accounts and trips alerts, so it needs your yes"
+
+# ---------- ftp ----------
+[[rule]]
+id = "ftp-anon"
+tags = ["ftp", "auth"]
+service = ["ftp"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script ftp-anon,ftp-syst {host}'
+signals = ["Anonymous FTP login allowed"]
+timeout = 90
+why = "Anonymous login is the cheapest win on the board"
+next = "browse and pull files: lftp -e 'ls; mirror .' {host}   (look for configs, backups, credentials)"
+
+[[rule]]
+id = "ftp-hydra"
+tags = ["ftp", "brute"]
+service = ["ftp"]
+risk = "intrusive"
+tool = "hydra"
+cmd = 'hydra -L {wl:users} -P {wl:passwords} -t 4 -f -s {port} ftp://{host}'
+signals = ["login:"]
+fail_is_negative = true
+timeout = 900
+why = "Credential guessing against FTP"
+
+# ---------- smb ----------
+[[rule]]
+id = "smb-null-shares"
+tags = ["smb", "auth"]
+service = ["smb"]
+risk = "safe"
+tool = "smbclient"
+cmd = 'smbclient -N -L //{host}'
+signals = ["Sharename"]
+fail_is_negative = true
+timeout = 60
+why = "Null session share listing"
+next = "list a share: smbclient -N //{host}/<share>   (then look for readable files)"
+
+[[rule]]
+id = "smb-nmap-info"
+tags = ["smb", "fingerprint"]
+service = ["smb"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script smb-os-discovery,smb2-security-mode,smb-protocols {host}'
+signals = ["not required"]
+timeout = 90
+why = "OS, dialects and whether SMB signing is enforced (relay material)"
+
+[[rule]]
+id = "smb-enum4linux"
+tags = ["smb", "enum"]
+service = ["smb"]
+risk = "noisy"
+tool = "enum4linux-ng"
+cmd = 'enum4linux-ng -A {host}'
+timeout = 300
+why = "Users, groups, shares and policies over SMB/RPC"
+
+[[rule]]
+id = "smb-vuln-scripts"
+tags = ["smb", "vuln"]
+service = ["smb"]
+risk = "intrusive"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script smb-vuln-* {host}'
+signals = ["VULNERABLE"]
+timeout = 300
+why = "Some smb-vuln scripts poke at the service hard enough to crash old boxes"
+
+# ---------- dns / smtp / databases / misc ----------
+[[rule]]
+id = "dns-version"
+tags = ["dns"]
+service = ["dns"]
+risk = "safe"
+tool = "dig"
+cmd = 'dig +short +time=3 +tries=1 @{host} -p {port} version.bind chaos txt'
+fail_is_negative = true
+timeout = 30
+why = "Resolver software and version"
+
+[[rule]]
+id = "dns-recursion"
+tags = ["dns", "misconfig"]
+service = ["dns"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script dns-recursion {host}'
+signals = ["Recursion appears to be enabled"]
+timeout = 60
+why = "Open recursion means amplification abuse"
+udp = false
+
+[[rule]]
+id = "smtp-commands"
+tags = ["smtp"]
+service = ["smtp"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script smtp-commands {host}'
+signals = ["VRFY", "EXPN"]
+timeout = 60
+why = "Which SMTP verbs are on (VRFY/EXPN enable user enumeration)"
+
+[[rule]]
+id = "smtp-open-relay"
+tags = ["smtp", "misconfig"]
+service = ["smtp"]
+risk = "noisy"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script smtp-open-relay {host}'
+signals = ["Server is an open relay"]
+timeout = 120
+why = "Tries relay paths. Leaves test mails in logs"
+
+[[rule]]
+id = "mysql-info"
+tags = ["db", "auth"]
+service = ["mysql"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script mysql-info,mysql-empty-password {host}'
+signals = ["root account has empty password", "anonymous"]
+timeout = 90
+why = "Version, capabilities and empty root password"
+next = "try the empty root password: mysql -h {host} -u root"
+
+[[rule]]
+id = "redis-info"
+tags = ["db", "auth"]
+service = ["redis"]
+risk = "safe"
+tool = "redis-cli"
+cmd = 'redis-cli -h {host} -p {port} --no-auth-warning INFO server'
+signals = ["redis_version"]
+fail_is_negative = true
+timeout = 20
+why = "Unauthenticated Redis answers INFO. That alone is a finding"
+next = "no auth means full read access: redis-cli -h {host} --scan | head, and check CONFIG GET dir"
+
+[[rule]]
+id = "mongodb-info"
+tags = ["db", "auth"]
+service = ["mongodb"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script mongodb-info,mongodb-databases {host}'
+signals = ["totalSize", "databases"]
+timeout = 90
+why = "Open MongoDB lists its databases without auth"
+
+[[rule]]
+id = "rdp-enc"
+tags = ["rdp"]
+service = ["rdp"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script rdp-enum-encryption,rdp-ntlm-info {host}'
+signals = ["CredSSP (NLA): SUCCESS"]
+timeout = 90
+why = "NLA state, encryption levels and host info leaked via NTLM"
+
+[[rule]]
+id = "vnc-info"
+tags = ["vnc"]
+service = ["vnc"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script vnc-info {host}'
+timeout = 60
+why = "Auth types offered by the VNC server"
+
+[[rule]]
+id = "telnet-info"
+tags = ["telnet"]
+service = ["telnet"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script telnet-encryption,telnet-ntlm-info {host}'
+timeout = 60
+why = "Telnet is cleartext. What does this one leak?"
+
+[[rule]]
+id = "ldap-rootdse"
+tags = ["ldap"]
+service = ["ldap"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script ldap-rootdse {host}'
+timeout = 60
+why = "Naming contexts and domain info via anonymous rootDSE"
+
+[[rule]]
+id = "nfs-exports"
+tags = ["nfs"]
+service = ["rpc", "nfs"]
+risk = "safe"
+tool = "showmount"
+cmd = 'showmount -e {host}'
+signals = ["/"]
+fail_is_negative = true
+timeout = 30
+why = "World-readable NFS exports"
+
+[[rule]]
+id = "snmp-public"
+tags = ["snmp", "auth"]
+service = ["snmp"]
+udp = true
+risk = "safe"
+tool = "snmpwalk"
+cmd = 'snmpwalk -v2c -c public -t 3 -r 1 {host}:{port} system'
+signals = ["sysDescr"]
+fail_is_negative = true
+timeout = 60
+why = "Default community string 'public'"
+next = "dump more: snmpwalk -v2c -c public {host}   (users, processes, routes)"
+
+# ---------- any service with a known product/version ----------
+[[rule]]
+id = "searchsploit-version"
+tags = ["vuln", "cve"]
+service = ["*"]
+requires_product = true
+risk = "safe"
+tool = "searchsploit"
+cmd = 'searchsploit --disable-colour {query}'
+signals = [" | "]
+empty_if = ["Exploits: No Results"]
+timeout = 60
+why = "Offline exploit-db lookup for this exact product and version"
+
+[[rule]]
+id = "http-httpx"
+tags = ["web", "fingerprint"]
+service = ["http", "https"]
+risk = "safe"
+tool = "httpx"
+cmd = 'httpx -u {scheme}://{host}:{port} -title -status-code -tech-detect -web-server -silent -H "User-Agent: B3SK4R"'
+timeout = 60
+why = "Modern probe: title, status, web server and detected technologies in one line"
+
+[[rule]]
+id = "smb-netexec"
+tags = ["smb", "fingerprint"]
+service = ["smb"]
+risk = "safe"
+tool = "netexec"
+cmd = 'nxc smb {host} --port {port}'
+timeout = 90
+why = "Hostname, domain, OS and SMB signing in one shot (netexec, the modern crackmapexec)"
+
+[[rule]]
+id = "smtp-vrfy"
+tags = ["smtp"]
+service = ["smtp"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script smtp-commands,smtp-enum-users {host}'
+timeout = 60
+why = "Checks if VRFY/EXPN user enumeration is possible and lists supported SMTP commands"
+next = "if VRFY works: smtp-user-enum -M VRFY -U <wordlist> -t {host}"
+
+[[rule]]
+id = "dns-axfr"
+tags = ["dns"]
+service = ["dns"]
+risk = "noisy"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script dns-zone-transfer --script-args dns-zone-transfer.domain={host} {host}'
+timeout = 60
+why = "Attempts a DNS zone transfer (AXFR) — misconfigured name servers hand over the whole zone"
+empty_if = ["Transfer failed", "REFUSED", "connection refused"]
+next = "a successful transfer dumps every subdomain + internal hostnames the org has — feed straight into subdomain-enum"
+
+[[rule]]
+id = "https-testssl"
+tags = ["web", "tls"]
+service = ["https"]
+risk = "safe"
+tool = "testssl.sh"
+cmd = 'testssl.sh --quiet --color 0 -U {scheme}://{host}:{port}'
+timeout = 180
+why = "Deep TLS audit: protocol versions, cipher strength, and known vulns (Heartbleed, POODLE, BEAST, ROBOT...)"
+signals = ["VULNERABLE", "NOT ok", "weak"]
+ok_exit = [0, 1, 2]
+
+[[rule]]
+id = "http-wpscan"
+tags = ["web", "cms"]
+service = ["http", "https"]
+risk = "noisy"
+product_contains = ["wordpress"]
+tool = "wpscan"
+cmd = 'wpscan --url {scheme}://{host}:{port} --no-banner --random-user-agent --enumerate vp,vt,u'
+timeout = 240
+why = "WordPress-specific: vulnerable plugins/themes, usernames — only fires when WordPress was already fingerprinted"
+next = "cross-reference flagged plugin/theme versions against searchsploit"
+
+[[rule]]
+id = "generic-banner-grab"
+tags = ["fallback"]
+service = ["unknown"]
+risk = "safe"
+tool = "nmap"
+cmd = 'nmap -Pn -n -p {port} --script banner {host}'
+timeout = 30
+why = "Fingerprinting didn't recognize this service — grab whatever it says first on connect (banner-grabbing)"
+empty_if = ["banner: ERROR", "NSOCK ERROR"]
+next = "paste the banner into searchsploit, or try `nc {host} {port}` yourself and poke it"

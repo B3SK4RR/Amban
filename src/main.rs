@@ -1,0 +1,420 @@
+mod bootstrap;
+mod diagnose;
+mod engine;
+mod exec;
+mod llm;
+mod out;
+mod rules;
+mod scan;
+mod store;
+mod target;
+mod panes;
+mod tools;
+mod tui;
+mod ui;
+
+use engine::{Ctx, Opts};
+use std::path::{Path, PathBuf};
+use store::Store;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn help() {
+    ui::banner();
+    println!("  {}", ui::gold("USAGE"));
+    println!("    beskar <target> [flags]       hunt a single host (IPv4/IPv6/hostname) in the live interface");
+    println!("    beskar show <target>          dossier from the fact store");
+    println!("    beskar history                every target on record");
+    println!("    beskar lessons                what the experience library has learned");
+    println!("    beskar teach <match> <note>   teach it something, e.g. teach 'openssh 7.2' 'user enum CVE-2018-15473'");
+    println!("    beskar rules [--tag web]      list rules, risk and whether the tool is installed");
+    println!("    beskar doctor [--yes]         check (and fetch) every tool and wordlist the rules need");
+    println!();
+    println!("  {}", ui::gold("FLAGS"));
+    println!("    --quick         scan only the top 1000 TCP ports (default is all 65535)");
+    println!("    --udp           add a UDP top-25 sweep (needs root)");
+    println!("    --noisy         run 'noisy' rules without asking (intrusive ones always ask)");
+    println!("    --only-safe     run only 'safe' rules");
+    println!("    --tags a,b      only rules carrying one of these tags");
+    println!("    --lean          skip rules the library says are duds for this product");
+    println!("    --force         ignore the fact store and redo finished steps");
+    println!("    --yes           auto-approve tool installs (apt-get). does NOT lift any risk gate");
+    println!("    --authorized    confirm you have permission to test this target (recorded)");
+    println!("    --no-llm        never consult the LLM fallback");
+    println!("    --plain         no TUI, plain text output (automatic when not on a terminal)");
+    println!();
+    println!("  {}", ui::gold("IN THE INTERFACE"));
+    println!("    y / n           answer the popup: fire the command or pass. no files to dig through");
+    println!("    a               on a loud-rule popup: yes to every loud one this hunt");
+    println!("    up/down, f      pick a service / follow the hunt     PgUp/PgDn, End: scroll the log");
+    println!("    q               stand down (cancels the running tool, keeps everything saved)");
+    println!();
+    println!("  {}", ui::gold("LLM FALLBACK (optional)"));
+    println!("    BESKAR_LLM_URL=http://localhost:11434/v1/chat/completions  BESKAR_LLM_MODEL=llama3");
+    println!("    used only for services no rule covers. every suggestion goes through the y/n popup.");
+    println!();
+    println!("  data: {}", ui::dim(&store::data_dir().display().to_string()));
+    println!("  extra rules: {}", ui::dim(&store::config_dir().join("rules.d/*.toml").display().to_string()));
+    println!();
+}
+
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        help();
+        return;
+    }
+    let code = match args[0].as_str() {
+        "version" | "--version" => {
+            println!("beskar {}", VERSION);
+            0
+        }
+        "show" => cmd_show(&args[1..]),
+        "history" => cmd_history(),
+        "lessons" => cmd_lessons(),
+        "teach" => cmd_teach(&args[1..]),
+        "rules" => cmd_rules(&args[1..]),
+        "doctor" | "tools" => cmd_tools(&args[1..]),
+        "scan" | "hunt" => cmd_hunt(&args[1..]),
+        _ => cmd_hunt(&args),
+    };
+    std::process::exit(code);
+}
+
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--quick" => o.quick = true,
+            "--udp" => o.udp = true,
+            "--noisy" => o.noisy = true,
+            "--lean" => o.lean = true,
+            "--force" => o.force = true,
+            "--authorized" => o.authorized = true,
+            "--yes" | "-y" => o.yes = true,
+            "--only-safe" => o.only_safe = true,
+            "--no-llm" => o.no_llm = true,
+            "--plain" => o.plain = true,
+            "--loud" | "--fast" => o.profile = Some(scan::Profile::Loud),
+            "--stealth" | "--quiet" | "--sneaky" => o.profile = Some(scan::Profile::Stealth),
+            "--no-chase" => o.no_chase = true,
+            "--parallel" => {
+                i += 1;
+                let v = args.get(i).ok_or("--parallel needs a number")?;
+                o.parallel = v.parse().map_err(|_| format!("--parallel wants a number, got `{}`", v))?;
+            }
+            "--tags" => {
+                i += 1;
+                let v = args.get(i).ok_or("--tags needs a value")?;
+                o.tags = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            }
+            s if s.starts_with('-') => return Err(format!("unknown flag {}", s)),
+            s => {
+                if !o.target.is_empty() {
+                    return Err(format!("one target at a time (got `{}` and `{}`)", o.target, s));
+                }
+                o.target = s.to_string();
+            }
+        }
+        i += 1;
+    }
+    if o.target.is_empty() {
+        return Err("no target given".into());
+    }
+    let t = target::parse(&o.target)?;
+    o.target = t.host;
+    o.hint_port = t.hint_port;
+    Ok(o)
+}
+
+fn cmd_hunt(args: &[String]) -> i32 {
+    let mut o = match parse_opts(args) {
+        Ok(o) => o,
+        Err(e) => {
+            ui::fail(&e);
+            eprintln!("  try: beskar --help");
+            return 2;
+        }
+    };
+    if !ui::is_tty() {
+        o.plain = true;
+    }
+    match hunt(o) {
+        Ok(code) => code,
+        Err(e) => {
+            ui::fail(&e);
+            1
+        }
+    }
+}
+
+/// Everything that needs a plain terminal (prompts for password / authorization) happens before the TUI takes over.
+fn hunt(o: Opts) -> Result<i32, String> {
+    ui::banner();
+    let rs = std::sync::Arc::new(rules::load()?);
+    let store = Store::open()?;
+    let mut boot = bootstrap::Boot::new(o.yes);
+    let pre = out::Out::plain(PathBuf::new());
+
+    if !boot.ensure("nmap", &pre) {
+        return Err("no nmap, no hunt. install it and run again".into());
+    }
+
+    let tid = store.target_id(&o.target)?;
+    if !store.authorized(tid) {
+        if o.authorized {
+            store.authorize(tid);
+        } else {
+            ui::warn(&format!("target {} has no authorization on record.", ui::bold(&o.target)));
+            ui::info("the creed: only hunt what you own or have written permission to test.");
+            if ui::ask_exact(&format!("type 'yes' if you are authorized to test {}:", o.target), "yes") {
+                store.authorize(tid);
+            } else {
+                return Err("no authorization, no hunt. (use --authorized in scripts)".into());
+            }
+        }
+    }
+
+    // tool installs from inside the TUI can't type a sudo password, so cache it up front if tools are missing
+    if !scan::is_root() && bootstrap::which("sudo").is_some() && ui::is_tty() {
+        let missing = rs.rules.iter().filter(|r| bootstrap::which(&r.tool).is_none()).count();
+        let sudo_ok = std::process::Command::new("sudo").args(["-n", "true"]).status().map(|s| s.success()).unwrap_or(false);
+        if missing > 0 && !sudo_ok && (o.yes || ui::ask("some rule tools are missing. cache sudo now so I can fetch them mid-hunt?")) {
+            let _ = std::process::Command::new("sudo").arg("-v").status();
+        }
+    }
+
+    let started = ui::now();
+    let ts_dir = ui::fmt_ts(started).replace([' ', ':'], "-");
+    let loot: PathBuf = store::data_dir().join("loot").join(o.target.replace(':', "_")).join(ts_dir);
+    std::fs::create_dir_all(&loot).map_err(|e| format!("cannot create {}: {}", loot.display(), e))?;
+
+    let target = o.target.clone();
+    let mut ctx = Ctx { o: o.clone(), rs, store, boot, tid, loot: loot.clone(), started, tally: out::Tally::default(), profile: o.profile.unwrap_or(scan::Profile::Loud), lane: 0 };
+
+    if o.plain {
+        let out = out::Out::plain(loot);
+        engine::run(&mut ctx, &out);
+        return Ok(0);
+    }
+
+    let (out, rx) = out::Out::tui();
+    let handle = std::thread::spawn(move || {
+        engine::run(&mut ctx, &out);
+    });
+    let done = tui::run(rx, &target);
+    out::cancel();
+    let _ = handle.join();
+
+    // after the interface closes, leave a plain summary in the scrollback
+    println!();
+    match done {
+        Some(d) => {
+            println!("  {} {}", ui::gold("◆ BESKAR"), ui::bold(&target));
+            if d.bounties.is_empty() {
+                ui::meh("no bounties on this target.");
+            }
+            for (w, e, new) in &d.bounties {
+                ui::win(&format!("{} [{}]  {}", ui::bold(w), if *new { "new" } else { "remembered" }, ui::trunc(&e.replace(" ⏎ ", " · "), 110)));
+            }
+            if let Some(e) = &d.error {
+                ui::fail(e);
+            }
+            ui::info(&format!("dossier: {}", d.report));
+            println!("  {}", ui::gold("this is the way."));
+        }
+        None => ui::meh("stood down before the hunt reported back. what ran is in the fact store (beskar show)."),
+    }
+    println!();
+    Ok(0)
+}
+
+fn cmd_show(args: &[String]) -> i32 {
+    let Some(t) = args.first() else {
+        ui::fail("show what? beskar show <target>");
+        return 2;
+    };
+    let store = match Store::open() {
+        Ok(s) => s,
+        Err(e) => {
+            ui::fail(&e);
+            return 1;
+        }
+    };
+    match store.find_target(t) {
+        Some(tid) => {
+            println!("{}", engine::render_dossier(&store, tid, t));
+            0
+        }
+        None => {
+            ui::fail(&format!("never hunted {}", t));
+            1
+        }
+    }
+}
+
+fn cmd_history() -> i32 {
+    let store = match Store::open() {
+        Ok(s) => s,
+        Err(e) => {
+            ui::fail(&e);
+            return 1;
+        }
+    };
+    let t = store.targets();
+    if t.is_empty() {
+        ui::meh("empty ledger. go hunt something.");
+        return 0;
+    }
+    println!("  {:<28} {:<17} {:>5} {:>5} {:>8}", ui::bold("target"), "last hunt", "svcs", "runs", "bounties");
+    for (host, last, svcs, runs, finds) in t {
+        println!("  {:<28} {:<17} {:>5} {:>5} {:>8}", host, ui::fmt_ts(last), svcs, runs, ui::gold(&finds.to_string()));
+    }
+    0
+}
+
+fn cmd_lessons() -> i32 {
+    let store = match Store::open() {
+        Ok(s) => s,
+        Err(e) => {
+            ui::fail(&e);
+            return 1;
+        }
+    };
+    let l = store.all_lessons();
+    if l.is_empty() {
+        ui::meh("the library is empty. it learns as you hunt.");
+    }
+    for (key, rule, ls) in l {
+        println!("  {:<28} {:<20} runs {:>3}  hits {:>3}  intel {:>3}  empty {:>3}  {}", key, rule, ls.runs, ui::gold(&ls.hits.to_string()), ls.infos, ls.negs, ui::dim(&ui::trunc(&ls.last_hit_evidence, 40)));
+    }
+    let notes = store.all_notes();
+    if !notes.is_empty() {
+        println!();
+        println!("  {}", ui::gold("taught by you"));
+        for (k, n) in notes {
+            println!("    {:<24} {}", k, n);
+        }
+    }
+    0
+}
+
+fn cmd_teach(args: &[String]) -> i32 {
+    if args.len() < 2 {
+        ui::fail("usage: beskar teach <match> <note>   e.g. beskar teach 'openssh 7.2' 'user enum, try CVE-2018-15473'");
+        return 2;
+    }
+    let store = match Store::open() {
+        Ok(s) => s,
+        Err(e) => {
+            ui::fail(&e);
+            return 1;
+        }
+    };
+    match store.add_note(&args[0], &args[1..].join(" ")) {
+        Ok(()) => {
+            ui::win("noted. it'll bring this up whenever a service matches. we got lore now.");
+            0
+        }
+        Err(e) => {
+            ui::fail(&e);
+            1
+        }
+    }
+}
+
+fn cmd_rules(args: &[String]) -> i32 {
+    let tag = args.windows(2).find(|w| w[0] == "--tag").map(|w| w[1].clone());
+    let rs = match rules::load() {
+        Ok(r) => r,
+        Err(e) => {
+            ui::fail(&e);
+            return 1;
+        }
+    };
+    println!("  {:<20} {:<10} {:<14} {:<16} {}", ui::bold("rule"), "risk", "services", "tool", "why");
+    for r in &rs.rules {
+        if let Some(t) = &tag {
+            if !r.tags.contains(t) {
+                continue;
+            }
+        }
+        let risk = match r.risk.as_str() {
+            "safe" => ui::green("safe"),
+            "noisy" => ui::orange("noisy"),
+            _ => ui::red("intrusive"),
+        };
+        let have = if bootstrap::which(&r.tool).is_some() { ui::green("✓") } else { ui::red("✗") };
+        println!("  {:<20} {:<19} {:<14} {} {:<14} {}", r.id, risk, r.service.join(","), have, r.tool, ui::dim(&ui::trunc(&r.why, 50)));
+    }
+    println!("  {} rules loaded", rs.rules.len());
+    0
+}
+
+fn cmd_tools(args: &[String]) -> i32 {
+    let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+    let rs = match rules::load() {
+        Ok(r) => r,
+        Err(e) => {
+            ui::fail(&e);
+            return 1;
+        }
+    };
+    ui::banner();
+    println!("  {}", ui::gold("ARMORY INVENTORY"));
+    println!("  {}", ui::dim("looking on PATH, ~/.cargo/bin, ~/go/bin, ~/.local/bin, /opt, ~/tools and friends"));
+    println!();
+    let mut missing: Vec<&tools::ToolDef> = vec![];
+    let mut cat = "";
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    for d in tools::CATALOG {
+        if d.cat != cat {
+            cat = d.cat;
+            println!("  {}", ui::steel(&cat.to_uppercase()));
+        }
+        let tag = if d.modern { ui::gold(" ★modern") } else { String::new() };
+        match tools::find(d.name) {
+            Some(p) => {
+                let off = p.parent().map(|par| !path_dirs.iter().any(|x| x == par)).unwrap_or(false);
+                let note = if off { ui::orange("  (found OFF your PATH, beskar uses it anyway)") } else { String::new() };
+                println!("    {} {:<14}{} {}{}", ui::green("✓"), d.name, tag, ui::dim(&p.display().to_string()), note);
+            }
+            None => {
+                println!("    {} {:<14}{} {}", ui::red("✗"), d.name, tag, ui::dim(d.desc));
+                missing.push(d);
+            }
+        }
+    }
+    println!();
+    for (name, cands) in &rs.wordlists {
+        match cands.iter().find(|p| Path::new(p).exists()) {
+            Some(p) => println!("    {} wordlist {:<10} {}", ui::green("✓"), name, ui::dim(p)),
+            None => println!("    {} wordlist {:<10} {}", ui::red("✗"), name, ui::dim("(seclists)")),
+        }
+    }
+    println!();
+    if missing.is_empty() {
+        ui::win("armory full. nothing to fetch. we are so back.");
+        return 0;
+    }
+    let mut boot = bootstrap::Boot::new(yes);
+    let out = out::Out::plain(PathBuf::new());
+    ui::info(&format!("{} tool(s) missing. say yes per tool and I'll try apt, cargo, go, pipx in that order.", missing.len()));
+    for d in missing {
+        if tools::methods_for(d.name).is_empty() {
+            println!("    {} {} no install route on this box", ui::dim("·"), d.name);
+            continue;
+        }
+        boot.ensure(d.name, &out);
+    }
+    for (name, cands) in &rs.wordlists {
+        if !cands.iter().any(|p| Path::new(p).exists()) {
+            boot.install_pkg("seclists", &format!("wordlist `{}` missing", name), &out);
+            break;
+        }
+    }
+    0
+}

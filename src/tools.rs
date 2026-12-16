@@ -1,0 +1,227 @@
+//! Tool catalog, locator (finds tools even when they are not on PATH) and multi-method installer.
+use crate::exec;
+use crate::out::{Ask, AskKind, Kind, Out};
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+pub struct ToolDef {
+    pub name: &'static str,
+    pub bins: &'static [&'static str],
+    pub cat: &'static str,
+    pub desc: &'static str,
+    pub modern: bool,
+    pub apt: &'static str,
+    pub cargo: &'static str,
+    pub go: &'static str,
+    pub pipx: &'static str,
+}
+
+macro_rules! t {
+    ($n:expr, $b:expr, $c:expr, $d:expr, $m:expr, $a:expr, $ca:expr, $g:expr, $p:expr) => {
+        ToolDef { name: $n, bins: $b, cat: $c, desc: $d, modern: $m, apt: $a, cargo: $ca, go: $g, pipx: $p }
+    };
+}
+
+pub const CATALOG: &[ToolDef] = &[
+    t!("nmap", &["nmap"], "port scan", "the standard: sweeps, fingerprints, NSE scripts", false, "nmap", "", "", ""),
+    t!("rustscan", &["rustscan"], "port scan", "all 65535 ports in seconds, hands results to nmap", true, "rustscan", "rustscan", "", ""),
+    t!("feroxbuster", &["feroxbuster"], "content discovery", "fast recursive directory brute force", true, "feroxbuster", "feroxbuster", "", ""),
+    t!("ffuf", &["ffuf"], "content discovery", "fast fuzzer for paths, params and vhosts", true, "ffuf", "", "github.com/ffuf/ffuf/v2@latest", ""),
+    t!("gobuster", &["gobuster"], "content discovery", "dir/dns/vhost brute force", false, "gobuster", "", "github.com/OJ/gobuster/v3@latest", ""),
+    t!("httpx", &["httpx", "httpx-toolkit"], "web fingerprint", "probe web servers: title, status, tech", true, "httpx-toolkit", "", "github.com/projectdiscovery/httpx/cmd/httpx@latest", ""),
+    t!("whatweb", &["whatweb"], "web fingerprint", "identify CMS, frameworks, libraries", false, "whatweb", "", "", ""),
+    t!("nuclei", &["nuclei"], "vuln scan", "template-driven vulnerability scanner", true, "nuclei", "", "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest", ""),
+    t!("nikto", &["nikto"], "vuln scan", "classic web server misconfig checks", false, "nikto", "", "", ""),
+    t!("sslscan", &["sslscan"], "tls", "protocol and cipher audit", false, "sslscan", "", "", ""),
+    t!("ssh-audit", &["ssh-audit"], "ssh", "SSH crypto and version audit", true, "ssh-audit", "", "", "ssh-audit"),
+    t!("hydra", &["hydra"], "brute force", "online credential guessing", false, "hydra", "", "", ""),
+    t!("netexec", &["nxc", "netexec"], "smb", "modern SMB/WinRM/LDAP swiss army knife (successor to crackmapexec)", true, "netexec", "", "", "git+https://github.com/Pennyw0rth/NetExec"),
+    t!("enum4linux-ng", &["enum4linux-ng"], "smb", "SMB/RPC enumeration", true, "enum4linux-ng", "", "", "enum4linux-ng"),
+    t!("smbclient", &["smbclient"], "smb", "SMB share browsing", false, "smbclient", "", "", ""),
+    t!("dig", &["dig"], "dns", "DNS queries", false, "dnsutils", "", "", ""),
+    t!("redis-cli", &["redis-cli"], "database", "talk to Redis", false, "redis-tools", "", "", ""),
+    t!("showmount", &["showmount"], "nfs", "list NFS exports", false, "nfs-common", "", "", ""),
+    t!("snmpwalk", &["snmpwalk"], "snmp", "walk SNMP trees", false, "snmp", "", "", ""),
+    t!("searchsploit", &["searchsploit"], "exploit lookup", "offline exploit-db search", false, "exploitdb", "", "", ""),
+    t!("curl", &["curl"], "http", "HTTP client", false, "curl", "", "", ""),
+    t!("subfinder", &["subfinder"], "dns", "passive+active subdomain enumeration", true, "subfinder", "", "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest", ""),
+    t!("assetfinder", &["assetfinder"], "dns", "subdomain enumeration via public sources", true, "", "", "github.com/tomnomnom/assetfinder@latest", ""),
+    t!("bloodhound-python", &["bloodhound-python", "bloodhound.py"], "active directory", "collects AD data for BloodHound (ldap/smb/wmi)", true, "", "", "", "bloodhound"),
+    t!("rusthound", &["rusthound", "rusthound-ce"], "active directory", "Rust BloodHound collector, faster than bloodhound-python", true, "", "rusthound", "", ""),
+    t!("ldapsearch", &["ldapsearch"], "active directory", "raw LDAP queries", false, "ldap-utils", "", "", ""),
+    t!("testssl.sh", &["testssl.sh", "testssl"], "tls", "deep TLS/cipher/vuln audit (heartbleed, POODLE, ...)", true, "testssl.sh", "", "", ""),
+    t!("wpscan", &["wpscan"], "web fingerprint", "WordPress-specific vuln + enum scanner", true, "wpscan", "", "", "wpscan"),
+    t!("gowitness", &["gowitness"], "web fingerprint", "screenshots every live web target automatically", true, "", "", "github.com/sensepost/gowitness@latest", ""),
+    t!("naabu", &["naabu"], "port scan", "fast SYN port scanner, alternative to rustscan", true, "naabu", "", "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest", ""),
+];
+
+pub fn def_for(name: &str) -> Option<&'static ToolDef> {
+    CATALOG.iter().find(|d| d.name == name || d.bins.contains(&name))
+}
+
+fn cache() -> &'static Mutex<HashMap<String, Option<PathBuf>>> {
+    static C: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn forget() {
+    cache().lock().unwrap().clear();
+}
+
+fn is_exec(p: &Path) -> bool {
+    p.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+}
+
+fn extra_dirs() -> Vec<PathBuf> {
+    let h = home();
+    let mut v: Vec<PathBuf> = vec![];
+    if let Ok(x) = std::env::var("BESKAR_EXTRA_PATH") {
+        v.extend(x.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
+    }
+    for d in [".cargo/bin", "go/bin", ".local/bin", ".local/share/pipx/bin", "bin", ".pdtm/go/bin"] {
+        v.push(h.join(d));
+    }
+    for d in ["/usr/local/go/bin", "/usr/local/bin", "/usr/local/sbin", "/usr/sbin", "/sbin", "/snap/bin", "/usr/games", "/opt/bin", "/usr/share/exploitdb"] {
+        v.push(PathBuf::from(d));
+    }
+    v
+}
+
+fn shallow_find(base: &Path, bin: &str, depth: u8, budget: &mut u32) -> Option<PathBuf> {
+    if depth == 0 || *budget == 0 {
+        return None;
+    }
+    let rd = std::fs::read_dir(base).ok()?;
+    let mut dirs = vec![];
+    for e in rd.flatten() {
+        if *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let p = e.path();
+        if p.file_name().map(|n| n == bin).unwrap_or(false) && is_exec(&p) {
+            return Some(p);
+        }
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            dirs.push(p);
+        }
+    }
+    dirs.into_iter().find_map(|d| shallow_find(&d, bin, depth - 1, budget))
+}
+
+fn locate_bin(bin: &str) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        if let Some(p) = std::env::split_paths(&path).map(|d| d.join(bin)).find(|p| is_exec(p)) {
+            return Some(p);
+        }
+    }
+    for d in extra_dirs() {
+        let p = d.join(bin);
+        if is_exec(&p) {
+            return Some(p);
+        }
+    }
+    // last resort: shallow walk of the usual "I cloned it somewhere" spots
+    let h = home();
+    let bases = [PathBuf::from("/opt"), h.join("tools"), h.join("Tools"), h.join("git"), h.join("src"), h.join("Downloads"), PathBuf::from("/usr/share")];
+    let mut budget = 40_000u32;
+    for b in bases {
+        if let Some(p) = shallow_find(&b, bin, 3, &mut budget) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Resolve a tool name (catalog name or binary) to an executable path, PATH or not.
+pub fn find(name: &str) -> Option<PathBuf> {
+    if let Some(hit) = cache().lock().unwrap().get(name) {
+        return hit.clone();
+    }
+    let bins: Vec<&str> = match def_for(name) {
+        Some(d) => d.bins.to_vec(),
+        None => vec![name],
+    };
+    let found = bins.iter().find_map(|b| locate_bin(b));
+    cache().lock().unwrap().insert(name.to_string(), found.clone());
+    found
+}
+
+fn have(bin: &str) -> bool {
+    locate_bin(bin).is_some()
+}
+
+pub struct Method {
+    pub label: String,
+    pub argv: Vec<String>,
+}
+
+pub fn methods_for(name: &str) -> Vec<Method> {
+    let mut v = vec![];
+    let (apt, cargo, go, pipx) = match def_for(name) {
+        Some(d) => (d.apt, d.cargo, d.go, d.pipx),
+        None => (crate::bootstrap::pkg_for(name), "", "", ""),
+    };
+    let root = crate::scan::is_root();
+    if !apt.is_empty() && have("apt-get") && (root || have("sudo")) {
+        let mut argv: Vec<String> = if root { vec![] } else { vec!["sudo".into(), "-n".into()] };
+        argv.extend(["apt-get", "install", "-y", "-qq", apt].iter().map(|s| s.to_string()));
+        v.push(Method { label: format!("apt-get install {}", apt), argv });
+    }
+    if !cargo.is_empty() && have("cargo") {
+        v.push(Method { label: format!("cargo install {}", cargo), argv: vec!["cargo".into(), "install".into(), cargo.into()] });
+    }
+    if !go.is_empty() && have("go") {
+        v.push(Method { label: format!("go install {}", go), argv: vec!["go".into(), "install".into(), go.into()] });
+    }
+    if !pipx.is_empty() && have("pipx") {
+        v.push(Method { label: format!("pipx install {}", pipx), argv: vec!["pipx".into(), "install".into(), pipx.into()] });
+    }
+    v
+}
+
+/// Try each install method in order until the tool can be found. Asks first unless `yes`.
+pub fn install(name: &str, why: &str, yes: bool, apt_updated: &mut bool, out: &Out) -> bool {
+    let ms = methods_for(name);
+    if ms.is_empty() {
+        out.log(Kind::Fail, 1, &format!("no way to install `{}` here (no apt/cargo/go/pipx route available)", name));
+        return false;
+    }
+    let plan = ms.iter().map(|m| m.label.clone()).collect::<Vec<_>>().join("  →  then  ");
+    let go = yes
+        || out.ask(Ask { kind: AskKind::Install, title: format!("fetch `{}`", name), why: why.to_string(), cmd: plan, risk: "safe".into() });
+    if !go {
+        return false;
+    }
+    let root = crate::scan::is_root();
+    for m in ms {
+        if out.cancelled() {
+            return false;
+        }
+        if m.argv.contains(&"apt-get".to_string()) && !*apt_updated {
+            let mut up: Vec<String> = if root { vec![] } else { vec!["sudo".into(), "-n".into()] };
+            up.extend(["apt-get", "update", "-qq"].iter().map(|s| s.to_string()));
+            let _ = exec::run(&up, 300, "apt-get update", out);
+            *apt_updated = true;
+        }
+        out.log(Kind::Info, 1, &format!("trying: {}", m.label));
+        let res = exec::run(&m.argv, 1800, &m.label, out);
+        forget();
+        if find(name).is_some() {
+            out.log(Kind::Win, 1, &format!("`{}` acquired via {}. we are so back", name, m.label.split_whitespace().next().unwrap_or("")));
+            return true;
+        }
+        let msg = format!("{}{}", res.out, res.err);
+        for l in msg.lines().rev().filter(|l| !l.trim().is_empty()).take(2).collect::<Vec<_>>().into_iter().rev() {
+            out.log(Kind::Meh, 2, &crate::ui::trunc(l, 120));
+        }
+        out.log(Kind::Warn, 1, &format!("{} didn't work", m.label));
+    }
+    false
+}
