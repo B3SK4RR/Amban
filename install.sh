@@ -33,8 +33,11 @@ ensure_c_toolchain() {
   fi
 }
 
+RUSTUP_JUST_BOOTSTRAPPED=0
+
 ensure_rust() {
   if rust_is_new_enough; then return 0; fi
+  RUSTUP_JUST_BOOTSTRAPPED=1
   echo "[*] cargo is missing or older than 1.$MIN_MINOR (distro packages are often stale) - installing a current toolchain via rustup"
   if ! have rustup; then
     if have curl; then
@@ -57,3 +60,12 @@ ensure_rust
 cargo build --release
 sudo install -m 0755 target/release/beskar /usr/local/bin/beskar
 echo "installed: $(command -v beskar)"
+
+if [ "$RUSTUP_JUST_BOOTSTRAPPED" = "1" ]; then
+  echo
+  echo "*** this shell's PATH still points at the old cargo/rustc. ***"
+  echo "*** 'beskar tools -y' shells out to plain 'cargo install', which would hit the same"
+  echo "*** too-old-rustc error again in THIS shell. Run one of these before using it:"
+  echo "***   . \"\$HOME/.cargo/env\""
+  echo "*** or just open a new terminal."
+fi
