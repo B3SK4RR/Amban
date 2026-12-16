@@ -231,6 +231,9 @@ fn restore_ownership_if_elevated() {
         _ => return,
     };
     let dir = store::data_dir();
+    if !dir.exists() {
+        return;
+    }
     let _ = std::process::Command::new("chown").arg("-R").arg(format!("{}:{}", uid, gid)).arg(&dir).status();
 }
 
