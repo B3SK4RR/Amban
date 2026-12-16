@@ -4,8 +4,12 @@ Autonomous recon engine for authorized pentest/CTF work. Give it a host, it swee
 
 ## Install
 
+Only needs `git` already on the box - `install.sh` bootstraps everything else
+itself (a C compiler and a current Rust toolchain via rustup), so it works on
+a fresh box whether or not Rust is installed yet, and regardless of how stale
+the distro's own `cargo` package is:
+
 ```
-sudo apt install -y build-essential cargo git
 git clone https://github.com/B3SK4RR/Amban.git
 cd Amban
 ./install.sh
