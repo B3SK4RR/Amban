@@ -178,7 +178,7 @@ fn cmd_hunt(args: &[String]) -> i32 {
 /// root; asking here beats a scan silently degrading to a slower connect-scan, or an install
 /// failing later on a `sudo -n` call with nothing cached. No-op if we're already root, if there's
 /// no terminal to prompt a password through (scripted/piped run), or if `sudo` isn't installed.
-fn ensure_root(reason: &str) {
+fn ensure_root(reason: &str, extra_env: Option<(&str, String)>) {
     if scan::is_root() || !ui::is_tty() {
         return;
     }
@@ -204,11 +204,15 @@ fn ensure_root(reason: &str) {
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new("sudo")
-        .arg("--preserve-env=PATH")
+    let mut cmd = std::process::Command::new("sudo");
+    cmd.arg("--preserve-env=PATH")
         .arg("env")
         .arg(format!("HOME={}", home))
-        .arg(format!("BESKAR_HOME={}", data_dir.display()))
+        .arg(format!("BESKAR_HOME={}", data_dir.display()));
+    if let Some((k, v)) = extra_env {
+        cmd.arg(format!("{}={}", k, v));
+    }
+    let err = cmd
         .arg(&exe)
         .args(&args)
         .exec(); // replaces this process on success; only returns on failure
@@ -235,7 +239,7 @@ fn hunt(o: Opts) -> Result<i32, String> {
     if o.resume.is_some() && o.label.is_some() {
         return Err("--label names a brand-new engagement, so it can't go with --resume".into());
     }
-    ensure_root(&format!("hunting {}", o.target));
+    ensure_root(&format!("hunting {}", o.target), None);
     ui::banner();
     let rs = std::sync::Arc::new(rules::load()?);
     let store = Store::open()?;
@@ -623,6 +627,17 @@ fn cmd_tools(args: &[String]) -> i32 {
             return 1;
         }
     };
+    // Re-exec'd after sudo elevation: ensure_root() replaces this process, so the banner and the
+    // full armory scan already ran once in the unprivileged pass. Skip straight to the installs.
+    if let Ok(csv) = std::env::var("BESKAR_TOOLS_MISSING") {
+        let missing: Vec<&tools::ToolDef> = csv
+            .split(',')
+            .filter_map(|n| tools::CATALOG.iter().find(|d| d.name == n))
+            .collect();
+        ui::info(&format!("elevated — installing {} tool(s)", missing.len()));
+        install_missing(&missing, &rs, yes);
+        return 0;
+    }
     ui::banner();
     println!("  {}", ui::gold("ARMORY INVENTORY"));
     println!("  {}", ui::dim("looking on PATH, ~/.cargo/bin, ~/go/bin, ~/.local/bin, /opt, ~/tools and friends"));
@@ -660,7 +675,14 @@ fn cmd_tools(args: &[String]) -> i32 {
         ui::win("armory full. nothing to fetch. we are so back.");
         return 0;
     }
-    ensure_root("fetching missing tools");
+    let csv = missing.iter().map(|d| d.name).collect::<Vec<_>>().join(",");
+    ensure_root("fetching missing tools", Some(("BESKAR_TOOLS_MISSING", csv)));
+    install_missing(&missing, &rs, yes);
+    0
+}
+
+/// Install each missing catalog tool (per-tool spinner comes from tools::install), then seclists if a wordlist is absent.
+fn install_missing(missing: &[&tools::ToolDef], rs: &rules::RuleSet, yes: bool) {
     let mut boot = bootstrap::Boot::new(yes);
     let out = out::Out::plain(PathBuf::new());
     ui::info(&format!("{} tool(s) missing. say yes per tool and I'll try apt, cargo, go, pipx in that order.", missing.len()));
@@ -677,5 +699,4 @@ fn cmd_tools(args: &[String]) -> i32 {
             break;
         }
     }
-    0
 }
