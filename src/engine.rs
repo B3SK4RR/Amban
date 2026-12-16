@@ -922,9 +922,9 @@ fn chase_subdomain_enum(wc: &mut Ctx, out: &Out, domain: &str) {
         out.rule(RuleEv { port: 0, proto: "chase".into(), id: "crtsh-passive".into(), risk: "safe".into(), status: "failed".into(), evidence: String::new(), secs: (ui::now() - t0) as f64 });
     }
 
-    let active_tool = if tools::find("subfinder").is_some() || wc_ensure(wc, out, "subfinder") {
+    let active_tool = if wc_ensure(wc, out, "subfinder") {
         Some(("subfinder", format!("subfinder -silent -d {}", domain)))
-    } else if tools::find("assetfinder").is_some() || wc_ensure(wc, out, "assetfinder") {
+    } else if wc_ensure(wc, out, "assetfinder") {
         Some(("assetfinder", format!("assetfinder --subs-only {}", domain)))
     } else {
         None
@@ -962,7 +962,7 @@ fn chase_subdomain_enum(wc: &mut Ctx, out: &Out, domain: &str) {
     }
 
     let mut live_hosts: Vec<String> = vec![];
-    if !all.is_empty() && (tools::find("httpx").is_some() || wc_ensure(wc, out, "httpx")) {
+    if !all.is_empty() && wc_ensure(wc, out, "httpx") {
         let cmd = format!("httpx -l {} -silent -title -status-code -tech-detect", list_path.display());
         out.rule(RuleEv { port: 0, proto: "chase".into(), id: "httpx-live".into(), risk: "safe".into(), status: "running".into(), evidence: String::new(), secs: 0.0 });
         let t2 = ui::now();
@@ -974,7 +974,7 @@ fn chase_subdomain_enum(wc: &mut Ctx, out: &Out, domain: &str) {
             live_hosts = res.out.lines().filter_map(|l| l.split_whitespace().next()).map(|s| s.to_string()).collect();
         }
     }
-    if !live_hosts.is_empty() && (tools::find("gowitness").is_some() || wc_ensure(wc, out, "gowitness")) {
+    if !live_hosts.is_empty() && wc_ensure(wc, out, "gowitness") {
         let shots = dir.join("screenshots");
         let _ = std::fs::create_dir_all(&shots);
         let urls_path = dir.join("live-urls.txt");
@@ -1012,6 +1012,9 @@ fn wc_ensure(wc: &Ctx, out: &Out, tool: &str) -> bool {
         let mut updated = false;
         tools::install(tool, &format!("`{}` would help this chase chain", tool), wc.o.yes, &mut updated, out)
     } else {
+        // Already on this box - still worth a quick, silent latest-version check rather than
+        // reusing a build from months ago forever (the same staleness bug just fixed for wbird).
+        tools::ensure_latest(tool, out);
         true
     }
 }
@@ -1025,9 +1028,9 @@ fn chase_bloodhound(wc: &mut Ctx, out: &Out, domain: &str, dc: &str) {
     let dir = wc.loot.join("bloodhound");
     let _ = std::fs::create_dir_all(&dir);
 
-    let (tool, cmd) = if tools::find("rusthound").is_some() || wc_ensure(wc, out, "rusthound") {
+    let (tool, cmd) = if wc_ensure(wc, out, "rusthound") {
         ("rusthound".to_string(), format!("rusthound -d {} -u '' -p '' -n {} -z -o {}", domain, dc, dir.display()))
-    } else if tools::find("bloodhound-python").is_some() || wc_ensure(wc, out, "bloodhound-python") {
+    } else if wc_ensure(wc, out, "bloodhound-python") {
         ("bloodhound-python".to_string(), format!("bloodhound-python -u '' -p '' --no-pass -d {} -ns {} -c All --zip -op {}/bh", domain, dc, dir.display()))
     } else {
         out.log(Kind::Meh, 1, "no BloodHound collector available (rusthound / bloodhound-python) and neither could be fetched. skipping.");
