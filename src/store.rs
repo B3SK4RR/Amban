@@ -74,6 +74,21 @@ pub struct SvcRow {
     pub version: String,
 }
 
+pub struct CredRow {
+    pub principal: String,
+    pub secret: String,
+    pub kind: String,
+    pub source_rule: String,
+    pub evidence: String,
+}
+
+pub struct AccessRow {
+    pub principal: String,
+    pub level: String,
+    pub source_rule: String,
+    pub evidence: String,
+}
+
 impl Store {
     pub fn open() -> Result<Store, String> {
         let dir = data_dir();
@@ -86,7 +101,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, target_id INTEGER, port INTEGER, proto TEXT, rule_id TEXT, fingerprint TEXT, risk TEXT, cmd TEXT, why TEXT, status TEXT, evidence TEXT, exit_code INTEGER, secs REAL, output_path TEXT, started INTEGER);
              CREATE INDEX IF NOT EXISTS runs_lookup ON runs(target_id,port,proto,rule_id);
              CREATE TABLE IF NOT EXISTS lessons(key TEXT, rule_id TEXT, runs INTEGER DEFAULT 0, hits INTEGER DEFAULT 0, infos INTEGER DEFAULT 0, negs INTEGER DEFAULT 0, last_hit_target TEXT DEFAULT '', last_hit_evidence TEXT DEFAULT '', last_hit_ts INTEGER DEFAULT 0, PRIMARY KEY(key,rule_id));
-             CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, key TEXT, note TEXT, created INTEGER);",
+             CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, key TEXT, note TEXT, created INTEGER);
+             CREATE TABLE IF NOT EXISTS credentials(target_id INTEGER, principal TEXT, secret TEXT, kind TEXT, source_rule TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,secret));
+             CREATE TABLE IF NOT EXISTS access_levels(target_id INTEGER, principal TEXT, level TEXT, source_rule TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,level));",
         )
         .map_err(|e| e.to_string())?;
         Ok(Store { conn })
@@ -133,6 +150,49 @@ impl Store {
              ON CONFLICT(target_id,port,proto) DO UPDATE SET state='open',name=?4,canon=?5,product=?6,version=?7,extra=?8,tunnel=?9,fingerprint=?10,scripts=?11,last_seen=?12",
             params![tid, s.port, s.proto, s.name, canon, s.product, s.version, s.extra, s.tunnel, fp, scripts, crate::ui::now()],
         );
+    }
+
+    /// Record a credential wbird's graph will read as a node later — same upsert-on-conflict
+    /// shape as upsert_service, keyed so the same principal+secret seen twice is one row.
+    pub fn upsert_credential(&self, tid: i64, principal: &str, secret: &str, kind: &str, source_rule: &str, evidence: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO credentials(target_id,principal,secret,kind,source_rule,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(target_id,principal,secret) DO UPDATE SET kind=?4,source_rule=?5,evidence=?6,last_seen=?7",
+            params![tid, principal, secret, kind, source_rule, evidence, crate::ui::now()],
+        );
+    }
+
+    /// Record a confirmed access level (admin, domain_admin, root, system, ...) for a principal.
+    pub fn upsert_access_level(&self, tid: i64, principal: &str, level: &str, source_rule: &str, evidence: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO access_levels(target_id,principal,level,source_rule,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(target_id,principal,level) DO UPDATE SET source_rule=?4,evidence=?5,last_seen=?6",
+            params![tid, principal, level, source_rule, evidence, crate::ui::now()],
+        );
+    }
+
+    pub fn credentials_of(&self, tid: i64) -> Vec<CredRow> {
+        let mut out = vec![];
+        if let Ok(mut st) = self.conn.prepare("SELECT principal,secret,kind,source_rule,evidence FROM credentials WHERE target_id=?1 ORDER BY principal") {
+            if let Ok(rows) = st.query_map(params![tid], |r| {
+                Ok(CredRow { principal: r.get(0)?, secret: r.get(1)?, kind: r.get(2)?, source_rule: r.get(3)?, evidence: r.get(4)? })
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
+    }
+
+    pub fn access_levels_of(&self, tid: i64) -> Vec<AccessRow> {
+        let mut out = vec![];
+        if let Ok(mut st) = self.conn.prepare("SELECT principal,level,source_rule,evidence FROM access_levels WHERE target_id=?1 ORDER BY principal") {
+            if let Ok(rows) = st.query_map(params![tid], |r| {
+                Ok(AccessRow { principal: r.get(0)?, level: r.get(1)?, source_rule: r.get(2)?, evidence: r.get(3)? })
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
     }
 
     /// Latest run for this exact step+fingerprint that actually finished (found, info or negative).
@@ -288,5 +348,47 @@ impl Store {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_store() -> Store {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE targets(id INTEGER PRIMARY KEY, host TEXT UNIQUE NOT NULL, first_seen INTEGER, last_seen INTEGER, authorized_at INTEGER);
+             CREATE TABLE credentials(target_id INTEGER, principal TEXT, secret TEXT, kind TEXT, source_rule TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,secret));
+             CREATE TABLE access_levels(target_id INTEGER, principal TEXT, level TEXT, source_rule TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,level));",
+        )
+        .unwrap();
+        Store { conn }
+    }
+
+    #[test]
+    fn credentials_and_access_levels_round_trip() {
+        let st = mem_store();
+        let tid = 1i64;
+        st.upsert_credential(tid, "CORP.LOCAL\\jsmith", "Passw0rd!", "password", "smb-netexec", "[+] CORP.LOCAL\\jsmith:Passw0rd! (Pwn3d!)");
+        st.upsert_access_level(tid, "CORP.LOCAL\\jsmith", "admin", "smb-netexec", "[+] CORP.LOCAL\\jsmith:Passw0rd! (Pwn3d!)");
+        // same principal+secret again should update in place, not duplicate
+        st.upsert_credential(tid, "CORP.LOCAL\\jsmith", "Passw0rd!", "password", "smb-netexec", "seen again");
+
+        let creds = st.credentials_of(tid);
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].principal, "CORP.LOCAL\\jsmith");
+        assert_eq!(creds[0].secret, "Passw0rd!");
+        assert_eq!(creds[0].kind, "password");
+        assert_eq!(creds[0].evidence, "seen again");
+
+        let lvls = st.access_levels_of(tid);
+        assert_eq!(lvls.len(), 1);
+        assert_eq!(lvls[0].principal, "CORP.LOCAL\\jsmith");
+        assert_eq!(lvls[0].level, "admin");
+
+        // a different target must not see these rows
+        assert!(st.credentials_of(2).is_empty());
+        assert!(st.access_levels_of(2).is_empty());
     }
 }

@@ -275,6 +275,71 @@ fn smb_domain_signal(loot: &Path, port: u16) -> Option<String> {
 }
 
 
+/// Scan a finished rule's raw output for recognizable credential/access-level signals and
+/// record them as structured facts in Amban's own store — same "read real tool output for a
+/// real signal" approach as smb_domain_signal above, just applied inline on what's already
+/// in memory instead of re-reading loot off disk. wbird reads these tables, it doesn't write them.
+fn record_credential_signals(store: &Store, tid: i64, rule_id: &str, combined: &str) {
+    for raw in combined.lines() {
+        let line = raw.trim();
+
+        // netexec / crackmapexec: "SMB  10.10.11.5  445  DC01  [+] CORP.LOCAL\jsmith:Passw0rd! (Pwn3d!)"
+        if let Some(idx) = line.find("[+] ") {
+            let rest = &line[idx + 4..];
+            if let Some((principal, pass_part)) = rest.split_once(':') {
+                let principal = principal.trim();
+                let secret = pass_part.split(" (").next().unwrap_or(pass_part).trim();
+                if !principal.is_empty() && !secret.is_empty() && principal.contains('\\') {
+                    store.upsert_credential(tid, principal, secret, "password", rule_id, &ui::trunc(line, 160));
+                    if line.contains("(Pwn3d!)") {
+                        store.upsert_access_level(tid, principal, "admin", rule_id, &ui::trunc(line, 160));
+                    }
+                }
+            }
+        }
+
+        // secretsdump.py SAM/NTDS dump: "Administrator:500:aad3b435b51404ee...:31d6cfe0d16ae931...:::"
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() >= 4
+            && !parts[0].is_empty()
+            && !parts[1].is_empty()
+            && parts[1].chars().all(|c| c.is_ascii_digit())
+            && parts[2].len() == 32
+            && parts[3].len() == 32
+            && parts[2].chars().all(|c| c.is_ascii_hexdigit())
+            && parts[3].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            let secret = format!("{}:{}", parts[2], parts[3]);
+            store.upsert_credential(tid, parts[0], &secret, "ntlm_hash", rule_id, &ui::trunc(line, 160));
+        }
+
+        // hashcat/john cracked output: "31d6cfe0d16ae931b73c59d7e0c089c0:Password123"
+        if let Some((hash_part, plain_part)) = line.split_once(':') {
+            let plain_part = plain_part.trim();
+            if hash_part.len() == 32
+                && hash_part.chars().all(|c| c.is_ascii_hexdigit())
+                && !plain_part.is_empty()
+                && !plain_part.contains(':')
+            {
+                store.upsert_credential(tid, hash_part, plain_part, "cracked", rule_id, &ui::trunc(line, 160));
+            }
+        }
+    }
+
+    // phrase-level access signals with no attached principal in the line itself
+    let low = combined.to_lowercase();
+    for (needle, level) in [
+        ("domain admin", "domain_admin"),
+        ("administrator access", "admin"),
+        ("root shell", "root"),
+        ("nt authority\\system", "system"),
+    ] {
+        if low.contains(needle) {
+            store.upsert_access_level(tid, "(unspecified)", level, rule_id, &ui::trunc(combined, 160));
+        }
+    }
+}
+
 fn view(s: &Svc, canon: &str) -> SvcView {
     SvcView { port: s.port, proto: s.proto.clone(), canon: canon.to_string(), product: s.product.clone(), version: s.version.split_whitespace().next().unwrap_or("").to_string() }
 }
@@ -517,6 +582,7 @@ fn execute(c: &mut Ctx, out: &Out, s: &Svc, canon: &str, fp: &str, sp: &StepSpec
         started,
     });
     c.store.bump_lesson(canon, &s.product.to_lowercase(), &sp.rule_id, &status, &c.o.target, &evidence);
+    record_credential_signals(&c.store, c.tid, &sp.rule_id, &combined);
     c.tally.ran += 1;
     match status.as_str() {
         "finding" => {
