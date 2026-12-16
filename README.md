@@ -2,6 +2,20 @@
 
 Autonomous recon engine for authorized pentest/CTF work. Give it a host, it sweeps ports, fingerprints services, runs the right tool + flags + wordlist per service, remembers results, and auto-chases leads (subdomain enum, BloodHound) in parallel. Ratatui dashboard, plain-text fallback.
 
+## Screenshots
+
+Picking a profile at the start of a hunt:
+
+![Loud/stealth profile picker](docs/screenshot-start.png)
+
+When a tool fails, Amban reads the error and proposes the fix inline instead of just logging a failure:
+
+![Auto-fix proposing a patch command](docs/screenshot-autofix.png)
+
+On a finished hunt, it offers to hand the fact store straight to [wbird](https://github.com/B3SK4RR/wbird) for attack-path planning:
+
+![Bounty collected, offering a wbird handoff](docs/screenshot-wbird-handoff.png)
+
 ## Install
 
 Only needs `git` already on the box — `install.sh` bootstraps everything else
