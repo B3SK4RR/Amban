@@ -79,6 +79,10 @@ pub struct CredRow {
     pub secret: String,
     pub kind: String,
     pub source_rule: String,
+    pub run_id: Option<i64>,
+    pub port: Option<i64>,
+    pub proto: Option<String>,
+    pub service: Option<String>,
     pub evidence: String,
 }
 
@@ -86,26 +90,40 @@ pub struct AccessRow {
     pub principal: String,
     pub level: String,
     pub source_rule: String,
+    pub run_id: Option<i64>,
+    pub port: Option<i64>,
+    pub proto: Option<String>,
+    pub service: Option<String>,
     pub evidence: String,
 }
+
+/// Lets a caller pin a credential/access-level fact to the exact run/port/service that produced
+/// it (wbird's graph wants that for service-scoped edges), without forcing every call site to
+/// know it — `smb_domain_signal`-style free-text matches genuinely don't have a single port/run.
+#[derive(Default, Clone, Copy)]
+pub struct FactOrigin<'a> {
+    pub run_id: Option<i64>,
+    pub port: Option<u16>,
+    pub proto: Option<&'a str>,
+    pub service: Option<&'a str>,
+}
+
+const SCHEMA: &str = "PRAGMA journal_mode=WAL;
+     CREATE TABLE IF NOT EXISTS targets(id INTEGER PRIMARY KEY, host TEXT UNIQUE NOT NULL, first_seen INTEGER, last_seen INTEGER, authorized_at INTEGER);
+     CREATE TABLE IF NOT EXISTS services(target_id INTEGER, port INTEGER, proto TEXT, state TEXT, name TEXT, canon TEXT, product TEXT, version TEXT, extra TEXT, tunnel TEXT, fingerprint TEXT, scripts TEXT, last_seen INTEGER, PRIMARY KEY(target_id,port,proto));
+     CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, target_id INTEGER, port INTEGER, proto TEXT, rule_id TEXT, fingerprint TEXT, risk TEXT, cmd TEXT, why TEXT, status TEXT, evidence TEXT, exit_code INTEGER, secs REAL, output_path TEXT, started INTEGER);
+     CREATE INDEX IF NOT EXISTS runs_lookup ON runs(target_id,port,proto,rule_id);
+     CREATE TABLE IF NOT EXISTS lessons(key TEXT, rule_id TEXT, runs INTEGER DEFAULT 0, hits INTEGER DEFAULT 0, infos INTEGER DEFAULT 0, negs INTEGER DEFAULT 0, last_hit_target TEXT DEFAULT '', last_hit_evidence TEXT DEFAULT '', last_hit_ts INTEGER DEFAULT 0, PRIMARY KEY(key,rule_id));
+     CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, key TEXT, note TEXT, created INTEGER);
+     CREATE TABLE IF NOT EXISTS credentials(target_id INTEGER, principal TEXT, secret TEXT, kind TEXT, source_rule TEXT, run_id INTEGER, port INTEGER, proto TEXT, service TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,secret));
+     CREATE TABLE IF NOT EXISTS access_levels(target_id INTEGER, principal TEXT, level TEXT, source_rule TEXT, run_id INTEGER, port INTEGER, proto TEXT, service TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,level));";
 
 impl Store {
     pub fn open() -> Result<Store, String> {
         let dir = data_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
         let conn = Connection::open(dir.join("beskar.db")).map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS targets(id INTEGER PRIMARY KEY, host TEXT UNIQUE NOT NULL, first_seen INTEGER, last_seen INTEGER, authorized_at INTEGER);
-             CREATE TABLE IF NOT EXISTS services(target_id INTEGER, port INTEGER, proto TEXT, state TEXT, name TEXT, canon TEXT, product TEXT, version TEXT, extra TEXT, tunnel TEXT, fingerprint TEXT, scripts TEXT, last_seen INTEGER, PRIMARY KEY(target_id,port,proto));
-             CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, target_id INTEGER, port INTEGER, proto TEXT, rule_id TEXT, fingerprint TEXT, risk TEXT, cmd TEXT, why TEXT, status TEXT, evidence TEXT, exit_code INTEGER, secs REAL, output_path TEXT, started INTEGER);
-             CREATE INDEX IF NOT EXISTS runs_lookup ON runs(target_id,port,proto,rule_id);
-             CREATE TABLE IF NOT EXISTS lessons(key TEXT, rule_id TEXT, runs INTEGER DEFAULT 0, hits INTEGER DEFAULT 0, infos INTEGER DEFAULT 0, negs INTEGER DEFAULT 0, last_hit_target TEXT DEFAULT '', last_hit_evidence TEXT DEFAULT '', last_hit_ts INTEGER DEFAULT 0, PRIMARY KEY(key,rule_id));
-             CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, key TEXT, note TEXT, created INTEGER);
-             CREATE TABLE IF NOT EXISTS credentials(target_id INTEGER, principal TEXT, secret TEXT, kind TEXT, source_rule TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,secret));
-             CREATE TABLE IF NOT EXISTS access_levels(target_id INTEGER, principal TEXT, level TEXT, source_rule TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,level));",
-        )
-        .map_err(|e| e.to_string())?;
+        conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         Ok(Store { conn })
     }
 
@@ -154,28 +172,30 @@ impl Store {
 
     /// Record a credential wbird's graph will read as a node later — same upsert-on-conflict
     /// shape as upsert_service, keyed so the same principal+secret seen twice is one row.
-    pub fn upsert_credential(&self, tid: i64, principal: &str, secret: &str, kind: &str, source_rule: &str, evidence: &str) {
+    /// `origin` is best-effort: a free-text match (secretsdump dump, phrase signal) genuinely
+    /// has no single port/run to pin, and that's fine — pass `FactOrigin::default()`.
+    pub fn upsert_credential(&self, tid: i64, principal: &str, secret: &str, kind: &str, source_rule: &str, origin: FactOrigin, evidence: &str) {
         let _ = self.conn.execute(
-            "INSERT INTO credentials(target_id,principal,secret,kind,source_rule,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7)
-             ON CONFLICT(target_id,principal,secret) DO UPDATE SET kind=?4,source_rule=?5,evidence=?6,last_seen=?7",
-            params![tid, principal, secret, kind, source_rule, evidence, crate::ui::now()],
+            "INSERT INTO credentials(target_id,principal,secret,kind,source_rule,run_id,port,proto,service,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(target_id,principal,secret) DO UPDATE SET kind=?4,source_rule=?5,run_id=?6,port=?7,proto=?8,service=?9,evidence=?10,last_seen=?11",
+            params![tid, principal, secret, kind, source_rule, origin.run_id, origin.port, origin.proto, origin.service, evidence, crate::ui::now()],
         );
     }
 
     /// Record a confirmed access level (admin, domain_admin, root, system, ...) for a principal.
-    pub fn upsert_access_level(&self, tid: i64, principal: &str, level: &str, source_rule: &str, evidence: &str) {
+    pub fn upsert_access_level(&self, tid: i64, principal: &str, level: &str, source_rule: &str, origin: FactOrigin, evidence: &str) {
         let _ = self.conn.execute(
-            "INSERT INTO access_levels(target_id,principal,level,source_rule,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6)
-             ON CONFLICT(target_id,principal,level) DO UPDATE SET source_rule=?4,evidence=?5,last_seen=?6",
-            params![tid, principal, level, source_rule, evidence, crate::ui::now()],
+            "INSERT INTO access_levels(target_id,principal,level,source_rule,run_id,port,proto,service,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(target_id,principal,level) DO UPDATE SET source_rule=?4,run_id=?5,port=?6,proto=?7,service=?8,evidence=?9,last_seen=?10",
+            params![tid, principal, level, source_rule, origin.run_id, origin.port, origin.proto, origin.service, evidence, crate::ui::now()],
         );
     }
 
     pub fn credentials_of(&self, tid: i64) -> Vec<CredRow> {
         let mut out = vec![];
-        if let Ok(mut st) = self.conn.prepare("SELECT principal,secret,kind,source_rule,evidence FROM credentials WHERE target_id=?1 ORDER BY principal") {
+        if let Ok(mut st) = self.conn.prepare("SELECT principal,secret,kind,source_rule,run_id,port,proto,service,evidence FROM credentials WHERE target_id=?1 ORDER BY principal") {
             if let Ok(rows) = st.query_map(params![tid], |r| {
-                Ok(CredRow { principal: r.get(0)?, secret: r.get(1)?, kind: r.get(2)?, source_rule: r.get(3)?, evidence: r.get(4)? })
+                Ok(CredRow { principal: r.get(0)?, secret: r.get(1)?, kind: r.get(2)?, source_rule: r.get(3)?, run_id: r.get(4)?, port: r.get(5)?, proto: r.get(6)?, service: r.get(7)?, evidence: r.get(8)? })
             }) {
                 out.extend(rows.flatten());
             }
@@ -185,9 +205,9 @@ impl Store {
 
     pub fn access_levels_of(&self, tid: i64) -> Vec<AccessRow> {
         let mut out = vec![];
-        if let Ok(mut st) = self.conn.prepare("SELECT principal,level,source_rule,evidence FROM access_levels WHERE target_id=?1 ORDER BY principal") {
+        if let Ok(mut st) = self.conn.prepare("SELECT principal,level,source_rule,run_id,port,proto,service,evidence FROM access_levels WHERE target_id=?1 ORDER BY principal") {
             if let Ok(rows) = st.query_map(params![tid], |r| {
-                Ok(AccessRow { principal: r.get(0)?, level: r.get(1)?, source_rule: r.get(2)?, evidence: r.get(3)? })
+                Ok(AccessRow { principal: r.get(0)?, level: r.get(1)?, source_rule: r.get(2)?, run_id: r.get(3)?, port: r.get(4)?, proto: r.get(5)?, service: r.get(6)?, evidence: r.get(7)? })
             }) {
                 out.extend(rows.flatten());
             }
@@ -206,11 +226,14 @@ impl Store {
             .ok()
     }
 
-    pub fn insert_run(&self, r: &RunRec) {
-        let _ = self.conn.execute(
+    /// Returns the new row's id (0 if the insert itself failed) so a caller can pin a derived
+    /// credential/access-level fact to the run that produced it, via `FactOrigin`.
+    pub fn insert_run(&self, r: &RunRec) -> i64 {
+        let ok = self.conn.execute(
             "INSERT INTO runs(target_id,port,proto,rule_id,fingerprint,risk,cmd,why,status,evidence,exit_code,secs,output_path,started) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![r.target_id, r.port, r.proto, r.rule_id, r.fingerprint, r.risk, r.cmd, r.why, r.status, r.evidence, r.exit_code, r.secs, r.output_path, r.started],
-        );
+        ).is_ok();
+        if ok { self.conn.last_insert_rowid() } else { 0 }
     }
 
     pub fn lessons_for(&self, canon: &str, product_lc: &str) -> HashMap<String, Lesson> {
@@ -355,32 +378,46 @@ impl Store {
 mod tests {
     use super::*;
 
+    /// Same schema `open()` would create on disk, so this never touches `BESKAR_HOME`/
+    /// `~/.local/share/beskar`.
     fn mem_store() -> Store {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE targets(id INTEGER PRIMARY KEY, host TEXT UNIQUE NOT NULL, first_seen INTEGER, last_seen INTEGER, authorized_at INTEGER);
-             CREATE TABLE credentials(target_id INTEGER, principal TEXT, secret TEXT, kind TEXT, source_rule TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,secret));
-             CREATE TABLE access_levels(target_id INTEGER, principal TEXT, level TEXT, source_rule TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,level));",
-        )
-        .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
         Store { conn }
     }
 
     #[test]
     fn credentials_and_access_levels_round_trip() {
         let st = mem_store();
-        let tid = 1i64;
-        st.upsert_credential(tid, "CORP.LOCAL\\jsmith", "Passw0rd!", "password", "smb-netexec", "[+] CORP.LOCAL\\jsmith:Passw0rd! (Pwn3d!)");
-        st.upsert_access_level(tid, "CORP.LOCAL\\jsmith", "admin", "smb-netexec", "[+] CORP.LOCAL\\jsmith:Passw0rd! (Pwn3d!)");
+        let tid = st.target_id("10.10.11.5").unwrap();
+
+        // free-text match (secretsdump/phrase style): no single port/run, FactOrigin::default()
+        st.upsert_credential(tid, "CORP.LOCAL\\jsmith", "Passw0rd!", "password", "smb-netexec", FactOrigin::default(), "[+] CORP.LOCAL\\jsmith:Passw0rd! (Pwn3d!)");
+        st.upsert_access_level(tid, "CORP.LOCAL\\jsmith", "admin", "smb-netexec", FactOrigin::default(), "[+] CORP.LOCAL\\jsmith:Passw0rd! (Pwn3d!)");
         // same principal+secret again should update in place, not duplicate
-        st.upsert_credential(tid, "CORP.LOCAL\\jsmith", "Passw0rd!", "password", "smb-netexec", "seen again");
+        st.upsert_credential(tid, "CORP.LOCAL\\jsmith", "Passw0rd!", "password", "smb-netexec", FactOrigin::default(), "seen again");
+
+        // rule-declared match (hydra-style): has a real port/proto/service/run to pin to
+        let run_id = st.insert_run(&RunRec {
+            target_id: tid, port: 22, proto: "tcp".into(), rule_id: "ssh-hydra".into(), fingerprint: "ssh|OpenSSH|8.2|".into(),
+            risk: "intrusive".into(), cmd: "hydra ...".into(), why: "credential guessing".into(), status: "finding".into(),
+            evidence: "login: admin   password: hunter2".into(), exit_code: Some(0), secs: 4.2, output_path: "".into(), started: 1_700_000_000,
+        });
+        assert!(run_id > 0, "insert_run should return a positive row id");
+        st.upsert_credential(tid, "admin", "hunter2", "password", "ssh-hydra", FactOrigin { run_id: Some(run_id), port: Some(22), proto: Some("tcp"), service: Some("ssh") }, "login: admin   password: hunter2");
 
         let creds = st.credentials_of(tid);
-        assert_eq!(creds.len(), 1);
-        assert_eq!(creds[0].principal, "CORP.LOCAL\\jsmith");
-        assert_eq!(creds[0].secret, "Passw0rd!");
-        assert_eq!(creds[0].kind, "password");
-        assert_eq!(creds[0].evidence, "seen again");
+        assert_eq!(creds.len(), 2);
+        let netexec = creds.iter().find(|c| c.principal == "CORP.LOCAL\\jsmith").expect("netexec credential");
+        assert_eq!(netexec.secret, "Passw0rd!");
+        assert_eq!(netexec.kind, "password");
+        assert_eq!(netexec.evidence, "seen again");
+        assert_eq!(netexec.run_id, None);
+        let hydra = creds.iter().find(|c| c.principal == "admin").expect("hydra credential");
+        assert_eq!(hydra.secret, "hunter2");
+        assert_eq!(hydra.run_id, Some(run_id));
+        assert_eq!(hydra.port, Some(22));
+        assert_eq!(hydra.service.as_deref(), Some("ssh"));
 
         let lvls = st.access_levels_of(tid);
         assert_eq!(lvls.len(), 1);
@@ -388,7 +425,8 @@ mod tests {
         assert_eq!(lvls[0].level, "admin");
 
         // a different target must not see these rows
-        assert!(st.credentials_of(2).is_empty());
-        assert!(st.access_levels_of(2).is_empty());
+        let other = st.target_id("10.10.11.9").unwrap();
+        assert!(st.credentials_of(other).is_empty());
+        assert!(st.access_levels_of(other).is_empty());
     }
 }

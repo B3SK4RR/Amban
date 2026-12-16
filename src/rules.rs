@@ -32,6 +32,27 @@ pub struct Rule {
     pub fail_is_negative: bool,
     #[serde(default)]
     pub next: String,
+    /// What access level a `"finding"` on this rule proves the operator has (e.g. "anonymous").
+    /// Free text, not an enum, so a new rule can name a new level without a schema change.
+    /// Complements `record_credential_signals`'s generic phrase scan in engine.rs: this is for
+    /// grants the output text itself doesn't name (anonymous FTP/SMB/Redis/MongoDB access).
+    #[serde(default)]
+    pub grants_access: Option<String>,
+    /// A known-default credential this rule's success always implies, as `"user:secret"` (either
+    /// side may be empty — e.g. `":public"` for the SNMP community string). Use this instead of
+    /// `credential_pattern` when the credential never varies by target.
+    #[serde(default)]
+    pub fixed_credential: Option<String>,
+    /// A regex with named captures `user` and/or `secret`, matched line-by-line against the
+    /// rule's own matched evidence when it finds something (e.g. hydra's own `login: … password:
+    /// …` output — not covered by `record_credential_signals`'s netexec/secretsdump/hashcat
+    /// patterns). Use this instead of `fixed_credential` when the credential varies by target.
+    #[serde(default)]
+    pub credential_pattern: Option<String>,
+    /// What kind of secret `fixed_credential`/`credential_pattern` captures: "password" (default),
+    /// "hash", or "community_string".
+    #[serde(default)]
+    pub credential_kind: Option<String>,
 }
 
 fn d_timeout() -> u64 {

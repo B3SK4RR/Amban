@@ -117,6 +117,7 @@ signals = ["login:"]
 fail_is_negative = true
 timeout = 900
 why = "Credential guessing. Can lock accounts and trips alerts, so it needs your yes"
+credential_pattern = 'login:\s*(?P<user>\S+)\s+password:\s*(?P<secret>\S+)'
 
 # ---------- ftp ----------
 [[rule]]
@@ -130,6 +131,7 @@ signals = ["Anonymous FTP login allowed"]
 timeout = 90
 why = "Anonymous login is the cheapest win on the board"
 next = "browse and pull files: lftp -e 'ls; mirror .' {host}   (look for configs, backups, credentials)"
+grants_access = "anonymous"
 
 [[rule]]
 id = "ftp-hydra"
@@ -142,6 +144,7 @@ signals = ["login:"]
 fail_is_negative = true
 timeout = 900
 why = "Credential guessing against FTP"
+credential_pattern = 'login:\s*(?P<user>\S+)\s+password:\s*(?P<secret>\S+)'
 
 # ---------- smb ----------
 [[rule]]
@@ -156,6 +159,7 @@ fail_is_negative = true
 timeout = 60
 why = "Null session share listing"
 next = "list a share: smbclient -N //{host}/<share>   (then look for readable files)"
+grants_access = "anonymous"
 
 [[rule]]
 id = "smb-nmap-info"
@@ -246,6 +250,10 @@ signals = ["root account has empty password", "anonymous"]
 timeout = 90
 why = "Version, capabilities and empty root password"
 next = "try the empty root password: mysql -h {host} -u root"
+# Deliberately no fixed_credential/grants_access here: this one rule's `signals` bundles two
+# unrelated things (blank root password vs. anonymous access) behind one "finding", so a fixed
+# fact would be a guess about which signal actually fired. Needs per-signal classification in
+# `rules::classify` before this can be extracted safely.
 
 [[rule]]
 id = "redis-info"
@@ -259,6 +267,7 @@ fail_is_negative = true
 timeout = 20
 why = "Unauthenticated Redis answers INFO. That alone is a finding"
 next = "no auth means full read access: redis-cli -h {host} --scan | head, and check CONFIG GET dir"
+grants_access = "anonymous"
 
 [[rule]]
 id = "mongodb-info"
@@ -270,6 +279,7 @@ cmd = 'nmap -Pn -n -p {port} --script mongodb-info,mongodb-databases {host}'
 signals = ["totalSize", "databases"]
 timeout = 90
 why = "Open MongoDB lists its databases without auth"
+grants_access = "anonymous"
 
 [[rule]]
 id = "rdp-enc"
@@ -337,6 +347,8 @@ fail_is_negative = true
 timeout = 60
 why = "Default community string 'public'"
 next = "dump more: snmpwalk -v2c -c public {host}   (users, processes, routes)"
+fixed_credential = ":public"
+credential_kind = "community_string"
 
 # ---------- any service with a known product/version ----------
 [[rule]]

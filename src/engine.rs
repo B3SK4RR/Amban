@@ -8,7 +8,8 @@ use crate::scan::{self, Profile, Svc};
 use crate::tools;
 use crate::diagnose::{self, Fix};
 use crate::panes;
-use crate::store::{Lesson, RunRec, Store};
+use crate::store::{FactOrigin, Lesson, RunRec, Store};
+use regex::Regex;
 use crate::ui;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -279,7 +280,10 @@ fn smb_domain_signal(loot: &Path, port: u16) -> Option<String> {
 /// record them as structured facts in Amban's own store — same "read real tool output for a
 /// real signal" approach as smb_domain_signal above, just applied inline on what's already
 /// in memory instead of re-reading loot off disk. wbird reads these tables, it doesn't write them.
-fn record_credential_signals(store: &Store, tid: i64, rule_id: &str, combined: &str) {
+fn record_credential_signals(store: &Store, tid: i64, rule_id: &str, s: &Svc, canon: &str, run_id: i64, combined: &str) {
+    // This rule's own run/service, when the signal has no port of its own (a phrase match
+    // spanning the whole output) it's still truthfully "this service's run said so".
+    let origin = FactOrigin { run_id: Some(run_id), port: Some(s.port), proto: Some(&s.proto), service: Some(canon) };
     for raw in combined.lines() {
         let line = raw.trim();
 
@@ -290,9 +294,9 @@ fn record_credential_signals(store: &Store, tid: i64, rule_id: &str, combined: &
                 let principal = principal.trim();
                 let secret = pass_part.split(" (").next().unwrap_or(pass_part).trim();
                 if !principal.is_empty() && !secret.is_empty() && principal.contains('\\') {
-                    store.upsert_credential(tid, principal, secret, "password", rule_id, &ui::trunc(line, 160));
+                    store.upsert_credential(tid, principal, secret, "password", rule_id, origin, &ui::trunc(line, 160));
                     if line.contains("(Pwn3d!)") {
-                        store.upsert_access_level(tid, principal, "admin", rule_id, &ui::trunc(line, 160));
+                        store.upsert_access_level(tid, principal, "admin", rule_id, origin, &ui::trunc(line, 160));
                     }
                 }
             }
@@ -310,7 +314,7 @@ fn record_credential_signals(store: &Store, tid: i64, rule_id: &str, combined: &
             && parts[3].chars().all(|c| c.is_ascii_hexdigit())
         {
             let secret = format!("{}:{}", parts[2], parts[3]);
-            store.upsert_credential(tid, parts[0], &secret, "ntlm_hash", rule_id, &ui::trunc(line, 160));
+            store.upsert_credential(tid, parts[0], &secret, "ntlm_hash", rule_id, origin, &ui::trunc(line, 160));
         }
 
         // hashcat/john cracked output: "31d6cfe0d16ae931b73c59d7e0c089c0:Password123"
@@ -321,7 +325,7 @@ fn record_credential_signals(store: &Store, tid: i64, rule_id: &str, combined: &
                 && !plain_part.is_empty()
                 && !plain_part.contains(':')
             {
-                store.upsert_credential(tid, hash_part, plain_part, "cracked", rule_id, &ui::trunc(line, 160));
+                store.upsert_credential(tid, hash_part, plain_part, "cracked", rule_id, origin, &ui::trunc(line, 160));
             }
         }
     }
@@ -335,9 +339,48 @@ fn record_credential_signals(store: &Store, tid: i64, rule_id: &str, combined: &
         ("nt authority\\system", "system"),
     ] {
         if low.contains(needle) {
-            store.upsert_access_level(tid, "(unspecified)", level, rule_id, &ui::trunc(combined, 160));
+            store.upsert_access_level(tid, "(unspecified)", level, rule_id, origin, &ui::trunc(combined, 160));
         }
     }
+}
+
+/// The complement to `record_credential_signals` above: facts a *rule itself* declares rather
+/// than ones mined from raw output. Needed for findings the generic scanner can't infer from
+/// text alone — a known-default credential that never appears as "user:secret" in the tool's own
+/// output (SNMP's "public" community string), or a bare access grant with no principal at all
+/// (anonymous FTP/SMB/Redis/MongoDB access). Only runs on a `"finding"`; most rules declare
+/// neither `grants_access` nor `fixed_credential`/`credential_pattern`, so this is a no-op for them.
+fn extract_declared_facts(store: &Store, tid: i64, r: &Rule, s: &Svc, canon: &str, run_id: i64, evidence: &str) {
+    let origin = FactOrigin { run_id: Some(run_id), port: Some(s.port), proto: Some(&s.proto), service: Some(canon) };
+    if let Some(level) = &r.grants_access {
+        store.upsert_access_level(tid, "(unspecified)", level, &r.id, origin, &ui::trunc(evidence, 160));
+    }
+    if let Some(fixed) = &r.fixed_credential {
+        let (user, secret) = fixed.split_once(':').unwrap_or((fixed.as_str(), ""));
+        upsert_cred_if_any(store, tid, r, user, secret, origin, evidence);
+    }
+    if let Some(pat) = &r.credential_pattern {
+        match Regex::new(pat) {
+            Ok(re) => {
+                for line in evidence.split(" ⏎ ") {
+                    if let Some(caps) = re.captures(line) {
+                        let user = caps.name("user").map(|m| m.as_str()).unwrap_or("");
+                        let secret = caps.name("secret").map(|m| m.as_str()).unwrap_or("");
+                        upsert_cred_if_any(store, tid, r, user, secret, origin, line);
+                    }
+                }
+            }
+            Err(_) => ui::meh(&format!("rule {}: credential_pattern is not a valid regex, skipping extraction", r.id)),
+        }
+    }
+}
+
+fn upsert_cred_if_any(store: &Store, tid: i64, r: &Rule, user: &str, secret: &str, origin: FactOrigin, evidence: &str) {
+    if user.is_empty() && secret.is_empty() {
+        return;
+    }
+    let principal = if user.is_empty() { "(unspecified)" } else { user };
+    store.upsert_credential(tid, principal, secret, r.credential_kind.as_deref().unwrap_or("password"), &r.id, origin, &ui::trunc(evidence, 160));
 }
 
 fn view(s: &Svc, canon: &str) -> SvcView {
@@ -559,13 +602,13 @@ fn execute(c: &mut Ctx, out: &Out, s: &Svc, canon: &str, fp: &str, sp: &StepSpec
         _ => match &sp.rule {
             Some(r) => rules::classify(r, res.code, &combined),
             None => {
-                let dummy = Rule { id: sp.rule_id.clone(), tags: vec![], service: vec![], ports: vec![], product_contains: vec![], requires_product: false, udp: false, risk: sp.risk.clone(), tool: argv[0].clone(), cmd: sp.cmd.clone(), timeout: sp.timeout, why: sp.why.clone(), signals: vec![], empty_if: vec![], ok_exit: vec![0], fail_is_negative: true, next: String::new() };
+                let dummy = Rule { id: sp.rule_id.clone(), tags: vec![], service: vec![], ports: vec![], product_contains: vec![], requires_product: false, udp: false, risk: sp.risk.clone(), tool: argv[0].clone(), cmd: sp.cmd.clone(), timeout: sp.timeout, why: sp.why.clone(), signals: vec![], empty_if: vec![], ok_exit: vec![0], fail_is_negative: true, next: String::new(), grants_access: None, fixed_credential: None, credential_pattern: None, credential_kind: None };
                 rules::classify(&dummy, res.code, &combined)
             }
         },
     };
 
-    c.store.insert_run(&RunRec {
+    let run_id = c.store.insert_run(&RunRec {
         target_id: c.tid,
         port: s.port,
         proto: s.proto.clone(),
@@ -582,7 +625,12 @@ fn execute(c: &mut Ctx, out: &Out, s: &Svc, canon: &str, fp: &str, sp: &StepSpec
         started,
     });
     c.store.bump_lesson(canon, &s.product.to_lowercase(), &sp.rule_id, &status, &c.o.target, &evidence);
-    record_credential_signals(&c.store, c.tid, &sp.rule_id, &combined);
+    record_credential_signals(&c.store, c.tid, &sp.rule_id, s, canon, run_id, &combined);
+    if status == "finding" {
+        if let Some(r) = &sp.rule {
+            extract_declared_facts(&c.store, c.tid, r, s, canon, run_id, &evidence);
+        }
+    }
     c.tally.ran += 1;
     match status.as_str() {
         "finding" => {

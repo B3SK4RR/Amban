@@ -2,6 +2,7 @@
 use crate::exec;
 use crate::out::{Ask, AskKind, Kind, Out};
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -70,8 +71,15 @@ pub fn forget() {
     cache().lock().unwrap().clear();
 }
 
+// Amban targets Linux (apt/go/pipx tooling); this is the one spot that needs a non-unix fallback
+// so the crate still type-checks when building/testing on a non-Linux dev machine.
+#[cfg(unix)]
 fn is_exec(p: &Path) -> bool {
     p.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+#[cfg(not(unix))]
+fn is_exec(p: &Path) -> bool {
+    p.metadata().map(|m| m.is_file()).unwrap_or(false)
 }
 
 fn home() -> PathBuf {
