@@ -114,6 +114,20 @@ pub struct AccessRow {
     pub evidence: String,
 }
 
+/// One row of the `findings` table — an exploit candidate or scan hit wbird's graph reads as a node.
+pub struct FindingRow {
+    pub source: String,
+    pub r#ref: String,
+    pub name: String,
+    pub cve: Option<String>,
+    pub severity: String,
+    pub source_rule: String,
+    pub port: Option<i64>,
+    pub proto: Option<String>,
+    pub service: Option<String>,
+    pub evidence: String,
+}
+
 /// One row of `beskar engagements` / the retention prompt.
 #[derive(Clone, Debug)]
 pub struct EngagementRow {
@@ -144,7 +158,8 @@ const SCHEMA: &str = "PRAGMA journal_mode=WAL;
      CREATE TABLE IF NOT EXISTS lessons(key TEXT, rule_id TEXT, runs INTEGER DEFAULT 0, hits INTEGER DEFAULT 0, infos INTEGER DEFAULT 0, negs INTEGER DEFAULT 0, last_hit_target TEXT DEFAULT '', last_hit_evidence TEXT DEFAULT '', last_hit_ts INTEGER DEFAULT 0, PRIMARY KEY(key,rule_id));
      CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, key TEXT, note TEXT, created INTEGER);
      CREATE TABLE IF NOT EXISTS credentials(target_id INTEGER, principal TEXT, secret TEXT, kind TEXT, source_rule TEXT, run_id INTEGER, port INTEGER, proto TEXT, service TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,secret));
-     CREATE TABLE IF NOT EXISTS access_levels(target_id INTEGER, principal TEXT, level TEXT, source_rule TEXT, run_id INTEGER, port INTEGER, proto TEXT, service TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,level));";
+     CREATE TABLE IF NOT EXISTS access_levels(target_id INTEGER, principal TEXT, level TEXT, source_rule TEXT, run_id INTEGER, port INTEGER, proto TEXT, service TEXT, evidence TEXT, last_seen INTEGER, PRIMARY KEY(target_id,principal,level));
+     CREATE TABLE IF NOT EXISTS findings(target_id INTEGER NOT NULL, source TEXT NOT NULL, ref TEXT NOT NULL, name TEXT, cve TEXT, severity TEXT, port INTEGER, proto TEXT, service TEXT, source_rule TEXT, evidence TEXT, last_seen INTEGER NOT NULL, PRIMARY KEY(target_id,source,ref));";
 
 fn es<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -294,6 +309,30 @@ impl Store {
              ON CONFLICT(target_id,principal,level) DO UPDATE SET source_rule=?4,run_id=?5,port=?6,proto=?7,service=?8,evidence=?9,last_seen=?10",
             params![tid, principal, level, source_rule, origin.run_id, origin.port, origin.proto, origin.service, evidence, crate::ui::now()],
         );
+    }
+
+    /// Record a finding (exploit candidate, scan hit) wbird's graph reads as a node. Keyed on
+    /// `(target_id, source, ref)` so the same hit seen twice is one row — same upsert-on-conflict
+    /// shape as `upsert_credential`. `ref` is a stable id (edb path for searchsploit, template-id
+    /// for nuclei); `cve` is the CVE when the source names one, else `None`.
+    pub fn upsert_finding(&self, tid: i64, source: &str, r#ref: &str, name: &str, cve: Option<&str>, severity: &str, source_rule: &str, origin: FactOrigin, evidence: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO findings(target_id,source,ref,name,cve,severity,port,proto,service,source_rule,evidence,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             ON CONFLICT(target_id,source,ref) DO UPDATE SET name=?4,cve=?5,severity=?6,port=?7,proto=?8,service=?9,source_rule=?10,evidence=?11,last_seen=?12",
+            params![tid, source, r#ref, name, cve, severity, origin.port, origin.proto, origin.service, source_rule, evidence, crate::ui::now()],
+        );
+    }
+
+    pub fn findings_of(&self, tid: i64) -> Vec<FindingRow> {
+        let mut out = vec![];
+        if let Ok(mut st) = self.conn.prepare("SELECT source,ref,name,cve,severity,source_rule,port,proto,service,evidence FROM findings WHERE target_id=?1 ORDER BY source,ref") {
+            if let Ok(rows) = st.query_map(params![tid], |r| {
+                Ok(FindingRow { source: r.get(0)?, r#ref: r.get(1)?, name: r.get(2)?, cve: r.get(3)?, severity: r.get(4)?, source_rule: r.get(5)?, port: r.get(6)?, proto: r.get(7)?, service: r.get(8)?, evidence: r.get(9)? })
+            }) {
+                out.extend(rows.flatten());
+            }
+        }
+        out
     }
 
     pub fn credentials_of(&self, tid: i64) -> Vec<CredRow> {
@@ -617,6 +656,36 @@ mod tests {
         let other = st.target_id(eng, "203.0.113.9").unwrap();
         assert!(st.credentials_of(other).is_empty());
         assert!(st.access_levels_of(other).is_empty());
+    }
+
+    #[test]
+    fn findings_round_trip_and_dedup() {
+        let st = mem_store();
+        let eng = st.create_engagement(Some("findings")).unwrap();
+        let tid = st.target_id(eng, "10.10.11.5").unwrap();
+
+        // searchsploit-style candidate: no CVE, pinned to the http service
+        st.upsert_finding(tid, "searchsploit", "linux/remote/25775.rb", "Nginx 1.3.9 < 1.4.0 - Chunked Encoding Stack", None, "unknown", "wbird:searchsploit_lookup", FactOrigin { run_id: None, port: Some(443), proto: Some("tcp"), service: Some("http") }, "searchsploit nginx");
+        // nuclei-style hit: has a CVE and severity
+        st.upsert_finding(tid, "nuclei", "CVE-2021-23017", "nginx resolver off-by-one", Some("CVE-2021-23017"), "high", "wbird:nuclei_scan", FactOrigin::default(), "[CVE-2021-23017] [dns] [high]");
+        // same (source,ref) again updates in place, not duplicate
+        st.upsert_finding(tid, "nuclei", "CVE-2021-23017", "nginx resolver off-by-one (confirmed)", Some("CVE-2021-23017"), "critical", "wbird:nuclei_scan", FactOrigin::default(), "seen again");
+
+        let found = st.findings_of(tid);
+        assert_eq!(found.len(), 2, "two distinct (source,ref) findings");
+        let ss = found.iter().find(|f| f.source == "searchsploit").expect("searchsploit finding");
+        assert_eq!(ss.r#ref, "linux/remote/25775.rb");
+        assert_eq!(ss.cve, None);
+        assert_eq!(ss.port, Some(443));
+        assert_eq!(ss.service.as_deref(), Some("http"));
+        let nu = found.iter().find(|f| f.source == "nuclei").expect("nuclei finding");
+        assert_eq!(nu.cve.as_deref(), Some("CVE-2021-23017"));
+        assert_eq!(nu.severity, "critical", "the re-upsert updated severity in place");
+        assert!(nu.name.contains("confirmed"));
+
+        // a different target sees none of these
+        let other = st.target_id(eng, "10.10.11.9").unwrap();
+        assert!(st.findings_of(other).is_empty());
     }
 
     #[test]
