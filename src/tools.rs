@@ -17,11 +17,26 @@ pub struct ToolDef {
     pub cargo: &'static str,
     pub go: &'static str,
     pub pipx: &'static str,
+    /// git-clone+build last-resort install route, for tools with no packaged distribution at
+    /// all (archived/unmaintained GitHub-only projects). Empty string means "no git route".
+    pub git: &'static str,
+    /// Shell command run with the clone dir as cwd to produce the binary. Runs via `sh -c`, so
+    /// `&&`/`;` chains and subshells are fine.
+    pub git_build: &'static str,
+    /// Path of the built binary, relative to the clone dir, to place in `~/.local/bin`.
+    pub git_bin: &'static str,
+    /// Doctor-only free-text note shown alongside the install route (or instead of one), for
+    /// caveats a plain route label can't carry: Kali-only apt packages, tools that need
+    /// mono/wine to run, build steps that need extra network, or "no route exists yet".
+    pub note: &'static str,
 }
 
 macro_rules! t {
     ($n:expr, $b:expr, $c:expr, $d:expr, $m:expr, $a:expr, $ca:expr, $g:expr, $p:expr) => {
-        ToolDef { name: $n, bins: $b, cat: $c, desc: $d, modern: $m, apt: $a, cargo: $ca, go: $g, pipx: $p }
+        ToolDef { name: $n, bins: $b, cat: $c, desc: $d, modern: $m, apt: $a, cargo: $ca, go: $g, pipx: $p, git: "", git_build: "", git_bin: "", note: "" }
+    };
+    ($n:expr, $b:expr, $c:expr, $d:expr, $m:expr, $a:expr, $ca:expr, $g:expr, $p:expr, $gr:expr, $gb:expr, $gbin:expr, $note:expr) => {
+        ToolDef { name: $n, bins: $b, cat: $c, desc: $d, modern: $m, apt: $a, cargo: $ca, go: $g, pipx: $p, git: $gr, git_build: $gb, git_bin: $gbin, note: $note }
     };
 }
 
@@ -56,11 +71,105 @@ pub const CATALOG: &[ToolDef] = &[
     t!("wpscan", &["wpscan"], "web fingerprint", "WordPress-specific vuln + enum scanner", true, "wpscan", "", "", "wpscan"),
     t!("gowitness", &["gowitness"], "web fingerprint", "screenshots every live web target automatically", true, "", "", "github.com/sensepost/gowitness@latest", ""),
     t!("naabu", &["naabu"], "port scan", "fast SYN port scanner, alternative to rustscan", true, "naabu", "", "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest", ""),
+
+    // --- wbird backend coverage (CLI binaries wbird's 16 abilities shell out to; see
+    //     cmd_tools_wbird / tools::WBIRD_BINS, which mirrors wbird's src/backends registry) ---
+    t!("hashcat", &["hashcat"], "cracking", "GPU-accelerated password/hash cracking", false, "hashcat", "", "", ""),
+    t!("impacket", &["secretsdump.py"], "active directory", "Impacket's secretsdump.py and friends — remote/offline secret extraction", true, "", "", "", "impacket"),
+    t!("ligolo-ng-agent", &["agent"], "pivoting", "Ligolo-ng agent (target-side half of the tunnel; pair with the `proxy` operator-side binary below)", true, "", "", "github.com/nicocha30/ligolo-ng/cmd/agent@latest", ""),
+    t!("ligolo-ng-proxy", &["proxy"], "pivoting", "Ligolo-ng proxy (operator-side half; not required by any wbird ability directly, but needed to actually catch an agent)", true, "", "", "github.com/nicocha30/ligolo-ng/cmd/proxy@latest", ""),
+    t!(
+        "evilginx2", &["evilginx"], "phishing",
+        "transparent reverse-proxy phishing framework (binary is named `evilginx`, not `evilginx2`)",
+        true, "", "", "", "",
+        "https://github.com/kgretzky/evilginx2",
+        "go build -o ./build/evilginx -mod=vendor main.go",
+        "build/evilginx",
+        ""
+    ),
+    t!(
+        "scarecrow", &["ScareCrow"], "payload",
+        "EDR-evading payload loader generator",
+        false, "", "", "", "",
+        "https://github.com/optiv/ScareCrow",
+        "go build -o ./ScareCrow .",
+        "ScareCrow",
+        "archived upstream (optiv no longer maintains it) — go build resolves modules from the Go proxy, needs outbound network to proxy.golang.org beyond the clone itself"
+    ),
+    t!(
+        "phishery", &["phishery"], "phishing",
+        "docx template URL injector for Basic-Auth credential capture",
+        false, "", "", "", "",
+        "https://github.com/ryhanson/phishery",
+        "test -f go.mod || go mod init github.com/ryhanson/phishery; go mod tidy; go build -o phishery .",
+        "phishery",
+        "unmaintained, pre-Go-modules source — the build step bootstraps a go.mod/go.sum on the fly, which needs outbound network to the Go module proxy"
+    ),
+    t!(
+        "setoolkit", &["setoolkit"], "social engineering",
+        "Social-Engineer Toolkit — spearphish/mass-mail console",
+        false, "set", "", "", "",
+        "https://github.com/trustedsec/social-engineer-toolkit",
+        "python3 -m pip install --user -r requirements.txt",
+        "setoolkit",
+        "the apt `set` package only exists on Kali's repos; everywhere else this falls through to the git+pip route"
+    ),
+    t!(
+        "metasploit", &["msfconsole"], "exploit",
+        "Metasploit Framework console",
+        false, "metasploit-framework", "", "", "",
+        "", "", "",
+        "apt route is Kali-only (the package doesn't exist on vanilla Debian/Ubuntu repos); elsewhere beskar downloads Rapid7's official msfinstall script to a file and runs it, same download-then-execute pattern install.sh uses for rustup — never piped straight from curl into sh"
+    ),
+    t!(
+        "evilclippy", &["EvilClippy.exe"], "payload",
+        "VBA macro obfuscation/stomping for malicious Office documents",
+        false, "", "", "", "",
+        "", "", "",
+        "Windows PE binary with no Linux source build attempted — beskar fetches the latest GitHub release .exe only; running it for real needs mono or wine on top, which beskar does NOT install for you"
+    ),
+    t!(
+        "shellforge", &["shellforge"], "payload",
+        "shellcode-mutation step wbird's shellforge_mutate ability shells out to",
+        false, "", "", "", "",
+        "", "", "",
+        "UNRESOLVED — no canonical upstream project matching wbird's shellforge params was identified; this is deliberately NOT wired to an installer. confirm the real upstream tool before adding a route; needs manual install until then"
+    ),
 ];
 
 pub fn def_for(name: &str) -> Option<&'static ToolDef> {
     CATALOG.iter().find(|d| d.name == name || d.bins.contains(&name))
 }
+
+/// One CLI binary a wbird ability shells out to, per its `build_command`.
+pub struct WbirdBin {
+    pub ability: &'static str,
+    pub bin: &'static str,
+}
+
+/// Mirrors wbird's own `src/backends` registry (16 abilities, one per `Box::new(...)` entry in
+/// `registry()`) - every CLI binary a wbird backend's `build_command` invokes. This is the thing
+/// a fully-green `beskar doctor` has to guarantee: if every line here resolves, every wbird
+/// ability can actually run. Keep this list in step with wbird's backends by hand; there's no
+/// automated cross-repo check for it (wbird isn't a dependency of this crate).
+pub const WBIRD_BINS: &[WbirdBin] = &[
+    WbirdBin { ability: "bloodhound_rusthound_collect", bin: "rusthound" },
+    WbirdBin { ability: "evilclippy_stomp", bin: "EvilClippy.exe" },
+    WbirdBin { ability: "evilginx2_launch", bin: "evilginx" },
+    WbirdBin { ability: "report_export", bin: "curl" },
+    WbirdBin { ability: "gophish_launch_campaign", bin: "curl" },
+    WbirdBin { ability: "hashcat_crack", bin: "hashcat" },
+    WbirdBin { ability: "impacket_secretsdump", bin: "secretsdump.py" },
+    WbirdBin { ability: "ligolo_agent_connect", bin: "agent" },
+    WbirdBin { ability: "metasploit_exploit", bin: "msfconsole" },
+    WbirdBin { ability: "netexec_smb_auth_check", bin: "nxc" },
+    WbirdBin { ability: "nuclei_scan", bin: "nuclei" },
+    WbirdBin { ability: "phishery_inject", bin: "phishery" },
+    WbirdBin { ability: "scarecrow_loader", bin: "ScareCrow" },
+    WbirdBin { ability: "searchsploit_lookup", bin: "searchsploit" },
+    WbirdBin { ability: "set_spearphish", bin: "setoolkit" },
+    WbirdBin { ability: "shellforge_mutate", bin: "shellforge" },
+];
 
 fn cache() -> &'static Mutex<HashMap<String, Option<PathBuf>>> {
     static C: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
@@ -218,9 +327,163 @@ pub struct Method {
     pub argv: Vec<String>,
 }
 
+/// One line of the verbose install/event log: every install attempt, win or lose, appends one
+/// of these as a JSON object to `install.log` under beskar's data dir, so a failed run can be
+/// replayed step-by-step after the fact instead of just leaving "didn't work" on the screen.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+pub struct LogEntry {
+    pub ts: String,
+    pub tool: String,
+    pub method: String,
+    pub cmd: String,
+    pub exit_code: Option<i32>,
+    pub outcome: String, // "success" | "failed" | "no_route" | "declined" | "cancelled" | "spawn_error" | "timeout"
+    pub stderr_tail: String,
+}
+
+pub fn data_dir() -> PathBuf {
+    home().join(".local/share/beskar")
+}
+
+pub fn log_path() -> PathBuf {
+    data_dir().join("install.log")
+}
+
+fn append_log(entry: &LogEntry) {
+    let path = log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(line) = serde_json::to_string(entry) else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
+fn log_attempt(tool: &str, method: &str, cmd: &str, exit_code: Option<i32>, outcome: &str, stderr_tail: &str) {
+    append_log(&LogEntry {
+        ts: crate::ui::fmt_ts(crate::ui::now()),
+        tool: tool.to_string(),
+        method: method.to_string(),
+        cmd: cmd.to_string(),
+        exit_code,
+        outcome: outcome.to_string(),
+        stderr_tail: stderr_tail.to_string(),
+    });
+}
+
+/// For callers that short-circuit before ever reaching `install()` (the armory scan skips
+/// straight past a tool it already knows has no install route, to avoid an install() call that
+/// would just immediately bail) - still worth one log line so the event log stays a complete
+/// record of what beskar looked at, not just what it actually tried to run.
+pub fn log_no_route(tool: &str) {
+    log_attempt(tool, "-", "-", None, "no_route", "");
+}
+
+/// Read every recorded attempt back out, oldest first, for `beskar doctor --log`. Lines that
+/// don't parse (hand-edited, truncated by a crash mid-write) are skipped rather than failing
+/// the whole read.
+pub fn read_log() -> Vec<LogEntry> {
+    let Ok(text) = std::fs::read_to_string(log_path()) else { return vec![] };
+    text.lines().filter_map(|l| serde_json::from_str::<LogEntry>(l).ok()).collect()
+}
+
+/// Render the log for a human: one line per attempt plus its stderr tail indented underneath.
+pub fn render_log() -> String {
+    let entries = read_log();
+    if entries.is_empty() {
+        return "(install.log is empty - nothing's been attempted yet)".to_string();
+    }
+    let mut s = String::new();
+    for e in entries {
+        let code = e.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+        s.push_str(&format!("[{}] {:<10} {:<28} exit={:<4} {}\n", e.ts, e.tool, e.method, code, e.outcome));
+        s.push_str(&format!("          $ {}\n", e.cmd));
+        for l in e.stderr_tail.lines() {
+            s.push_str(&format!("          | {}\n", l));
+        }
+    }
+    s
+}
+
+/// Where cloned-and-built tool sources live, and where their built binaries get symlinked/copied
+/// to so `locate_bin`'s `~/.local/bin` scan finds them. Shared by the git method and tests.
+pub fn git_src_dir(tool: &str) -> PathBuf {
+    home().join(".local/share/beskar/src").join(tool)
+}
+
+fn local_bin_dir() -> PathBuf {
+    home().join(".local/bin")
+}
+
+/// Build the idempotent shell script for the git-clone+build install route: clone (or
+/// fast-forward pull if already cloned), run the tool's own build command with the clone dir as
+/// cwd, then copy the resulting binary into `~/.local/bin` under its real name so the normal
+/// locator (and every other install method) finds it the same way. `set -e` means any step
+/// failing aborts the whole script with a non-zero exit, which `install()` treats like any other
+/// failed method - it just moves on to try the next one (there usually isn't one; git is the
+/// last resort).
+fn git_install_script(d: &ToolDef) -> String {
+    let dir = git_src_dir(d.name);
+    let bin_name = Path::new(d.git_bin).file_name().and_then(|n| n.to_str()).unwrap_or(d.name);
+    let dest = local_bin_dir().join(bin_name);
+    format!(
+        "set -e; mkdir -p {bindir}; if [ -d {dir}/.git ]; then git -C {dir} pull --ff-only --depth 1 || true; else rm -rf {dir}; mkdir -p $(dirname {dir}); git clone --depth 1 {repo} {dir}; fi; cd {dir} && {build}; cp -f {built} {dest}; chmod +x {dest}",
+        bindir = sh_quote(&local_bin_dir()),
+        dir = sh_quote(&dir),
+        repo = sh_quote_str(d.git),
+        build = d.git_build,
+        built = sh_quote(&dir.join(d.git_bin)),
+        dest = sh_quote(&dest),
+    )
+}
+
+fn sh_quote(p: &Path) -> String {
+    sh_quote_str(&p.display().to_string())
+}
+
+fn sh_quote_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Methods for the two tools whose install route genuinely isn't apt/cargo/go/pipx/git-build,
+/// and can't be folded into the generic git method: metasploit (distro-conditional: apt on
+/// Kali, Rapid7's own installer script elsewhere) and EvilClippy (a prebuilt Windows PE release
+/// asset, not something built from source here). Both are deliberately hand-rolled rather than
+/// another generic ToolDef field, since each is a one-off shape.
+fn special_methods(name: &str) -> Vec<Method> {
+    match name {
+        "metasploit" if have("curl") => {
+            // Same download-to-a-file-then-execute shape install.sh uses for rustup: a pipeline's
+            // exit status is only the last command's, so `curl ... | sh` would look successful
+            // even if the download itself failed.
+            let script = "set -e; d=$(mktemp -d); curl --proto '=https' --tlsv1.2 -sSf \
+                 https://raw.githubusercontent.com/rapid7/metasploit-framework/master/msfupdate.sh \
+                 -o \"$d/msfinstall\"; chmod 755 \"$d/msfinstall\"; \"$d/msfinstall\"; rm -rf \"$d\""
+                .to_string();
+            vec![Method { label: "msfinstall (Rapid7's official installer script)".into(), argv: vec!["sh".into(), "-c".into(), script] }]
+        }
+        "evilclippy" if have("curl") => {
+            let dest = local_bin_dir().join("EvilClippy.exe");
+            let script = format!(
+                "set -e; mkdir -p {bindir}; \
+                 url=$(curl -sSf https://api.github.com/repos/outflanknl/EvilClippy/releases/latest \
+                 | grep -o 'https://[^\"]*EvilClippy\\.exe' | head -n1); \
+                 [ -n \"$url\" ]; curl -sSfL \"$url\" -o {dest}; chmod +x {dest}",
+                bindir = sh_quote(&local_bin_dir()),
+                dest = sh_quote(&dest),
+            );
+            vec![Method { label: "fetch latest EvilClippy.exe release asset (needs mono/wine to run)".into(), argv: vec!["sh".into(), "-c".into(), script] }]
+        }
+        _ => vec![],
+    }
+}
+
 pub fn methods_for(name: &str) -> Vec<Method> {
     let mut v = vec![];
-    let (apt, cargo, go, pipx) = match def_for(name) {
+    let def = def_for(name);
+    let (apt, cargo, go, pipx) = match def {
         Some(d) => (d.apt, d.cargo, d.go, d.pipx),
         None => (crate::bootstrap::pkg_for(name), "", "", ""),
     };
@@ -245,6 +508,19 @@ pub fn methods_for(name: &str) -> Vec<Method> {
         let bin = locate_bin("pipx").map(|p| p.display().to_string()).unwrap_or_else(|| "pipx".into());
         v.push(Method { label: format!("pipx install {}", pipx), argv: vec![bin, "install".into(), pipx.into()] });
     }
+    // Last resort: clone the upstream repo and build it ourselves. Only reached by catalog
+    // entries that set `git` (the archived/unmaintained GitHub-only tools with no package route
+    // at all); everything above this still gets tried first when it applies.
+    if let Some(d) = def {
+        if !d.git.is_empty() && have("git") {
+            v.push(Method { label: format!("git clone+build {}", d.name), argv: vec!["sh".into(), "-c".into(), git_install_script(d)] });
+        }
+    }
+    // Resolve to the canonical catalog name before dispatching the hand-rolled special cases,
+    // so this still works whether the caller passed "metasploit"/"evilclippy" or one of their
+    // bins ("msfconsole"/"EvilClippy.exe") - the wbird-bins doctor check does the latter.
+    let canon = def.map(|d| d.name).unwrap_or(name);
+    v.extend(special_methods(canon));
     v
 }
 
@@ -253,17 +529,20 @@ pub fn install(name: &str, why: &str, yes: bool, apt_updated: &mut bool, out: &O
     let ms = methods_for(name);
     if ms.is_empty() {
         out.log(Kind::Fail, 1, &format!("no way to install `{}` here (no apt/cargo/go/pipx route available)", name));
+        log_attempt(name, "-", "-", None, "no_route", "");
         return false;
     }
     let plan = ms.iter().map(|m| m.label.clone()).collect::<Vec<_>>().join("  →  then  ");
     let go = yes
         || out.ask(Ask { kind: AskKind::Install, title: format!("fetch `{}`", name), why: why.to_string(), cmd: plan, risk: "safe".into() });
     if !go {
+        log_attempt(name, "-", "-", None, "declined", "");
         return false;
     }
     let root = crate::scan::is_root();
     for m in ms {
         if out.cancelled() {
+            log_attempt(name, &m.label, &m.argv.join(" "), None, "cancelled", "");
             return false;
         }
         if m.argv.contains(&"apt-get".to_string()) && !*apt_updated {
@@ -275,10 +554,20 @@ pub fn install(name: &str, why: &str, yes: bool, apt_updated: &mut bool, out: &O
         out.log(Kind::Info, 1, &format!("trying: {}", m.label));
         let res = exec::run(&m.argv, 1800, &m.label, out);
         forget();
+        let stderr_tail = res.err.lines().rev().filter(|l| !l.trim().is_empty()).take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        let cmd = m.argv.join(" ");
         if find(name).is_some() {
             out.log(Kind::Win, 1, &format!("`{}` acquired via {}. we are so back", name, m.label.split_whitespace().next().unwrap_or("")));
+            log_attempt(name, &m.label, &cmd, res.code, "success", &stderr_tail);
             return true;
         }
+        let outcome = match res.status {
+            exec::ExecStatus::Timeout => "timeout",
+            exec::ExecStatus::Cancelled => "cancelled",
+            exec::ExecStatus::SpawnFail(_) => "spawn_error",
+            exec::ExecStatus::Done => "failed",
+        };
+        log_attempt(name, &m.label, &cmd, res.code, outcome, &stderr_tail);
         let msg = format!("{}{}", res.out, res.err);
         for l in msg.lines().rev().filter(|l| !l.trim().is_empty()).take(2).collect::<Vec<_>>().into_iter().rev() {
             out.log(Kind::Meh, 2, &crate::ui::trunc(l, 120));
@@ -393,5 +682,146 @@ mod rustup_precedence_tests {
             fake_home.join(".cargo/bin/cargo").display().to_string(),
             "the install argv must use the resolved rustup-managed cargo path, not the bare \"cargo\" string"
         );
+    }
+}
+
+#[cfg(test)]
+mod wbird_hardening_tests {
+    use super::*;
+
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// methods_for() must offer a git clone+build route for evilginx2 - it has no apt/cargo/go/
+    /// pipx packaging anywhere, so the git method is its *only* route.
+    #[test]
+    fn methods_for_evilginx2_includes_a_git_method() {
+        let ms = methods_for("evilginx2");
+        assert!(
+            ms.iter().any(|m| m.label.starts_with("git clone+build")),
+            "evilginx2 should have a git clone+build method, got: {:?}",
+            ms.iter().map(|m| &m.label).collect::<Vec<_>>()
+        );
+        // and it should also resolve the same way via its bin name, since the wbird-bins doctor
+        // check looks tools up by the exact binary wbird invokes, not the catalog name.
+        let via_bin = methods_for("evilginx");
+        assert!(via_bin.iter().any(|m| m.label.starts_with("git clone+build")));
+    }
+
+    /// The constructed git-method command: clones the right repo, builds with the catalog's own
+    /// build command, and copies the resulting binary into ~/.local/bin under its real name -
+    /// every value must appear verbatim in the generated script so a failure is traceable back
+    /// to this exact command.
+    #[test]
+    fn git_install_script_for_evilginx2_has_the_exact_clone_build_and_place_steps() {
+        let d = def_for("evilginx2").expect("evilginx2 must be in the catalog");
+        let script = git_install_script(d);
+        assert!(script.contains("git clone --depth 1 'https://github.com/kgretzky/evilginx2'"), "{script}");
+        assert!(script.contains("go build -o ./build/evilginx -mod=vendor main.go"), "{script}");
+        assert!(script.contains("src/evilginx2"), "clone dir should be namespaced under beskar's data dir: {script}");
+        assert!(script.contains("build/evilginx"), "should reference the built binary's relative path: {script}");
+        assert!(script.contains(".local/bin/evilginx'"), "should place the binary at ~/.local/bin/evilginx: {script}");
+    }
+
+    /// Tools with no git route at all (everything apt/cargo/go/pipx covers, plus the two
+    /// hand-rolled special cases) must not get a spurious git method.
+    #[test]
+    fn tools_without_a_git_field_get_no_git_method() {
+        let ms = methods_for("nmap");
+        assert!(!ms.iter().any(|m| m.label.starts_with("git clone+build")));
+    }
+
+    /// metasploit and evilclippy are deliberately hand-rolled rather than generic git-build
+    /// routes; both must still produce at least one install method on a box with curl.
+    #[test]
+    fn special_cased_tools_get_their_hand_rolled_method() {
+        let msf = methods_for("metasploit");
+        assert!(msf.iter().any(|m| m.label.contains("msfinstall")), "{:?}", msf.iter().map(|m| &m.label).collect::<Vec<_>>());
+        // also resolvable by its bin name, the way the wbird-bins doctor check calls it
+        let msf_by_bin = methods_for("msfconsole");
+        assert!(msf_by_bin.iter().any(|m| m.label.contains("msfinstall")));
+
+        let ec = methods_for("evilclippy");
+        assert!(ec.iter().any(|m| m.label.contains("EvilClippy.exe")), "{:?}", ec.iter().map(|m| &m.label).collect::<Vec<_>>());
+    }
+
+    /// shellforge is explicitly unresolved: no apt/cargo/go/pipx/git route, and the catalog note
+    /// says so rather than quietly looking installable.
+    #[test]
+    fn shellforge_is_marked_unresolved_with_no_install_route() {
+        let d = def_for("shellforge").expect("shellforge must have a catalog entry so doctor can show its note");
+        assert!(methods_for("shellforge").is_empty(), "shellforge must not have a guessed-at install route");
+        assert!(d.note.to_lowercase().contains("unresolved"));
+    }
+
+    /// The wbird-bins manifest must be non-empty, match wbird's 16-ability registry, and every
+    /// one of its binaries must resolve to a catalog entry (so the doctor can always report
+    /// *something* about it: present, or a concrete install route / note if missing).
+    #[test]
+    fn wbird_bins_manifest_is_non_empty_and_every_binary_resolves_in_the_catalog() {
+        assert_eq!(WBIRD_BINS.len(), 16, "wbird has 16 abilities in its backends registry");
+        for wb in WBIRD_BINS {
+            assert!(!wb.ability.is_empty());
+            assert!(!wb.bin.is_empty());
+            assert!(def_for(wb.bin).is_some(), "no catalog entry resolves wbird's `{}` binary (ability {})", wb.bin, wb.ability);
+        }
+    }
+
+    /// The install log: an attempt gets appended as one parseable JSON line, and render_log()
+    /// produces human-readable output containing the command and outcome.
+    #[test]
+    fn install_log_round_trips_through_append_and_render() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("beskar-test-log-{}", std::process::id()));
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &tmp);
+
+        log_attempt("testtool", "apt-get install testtool", "apt-get install -y testtool", Some(1), "failed", "E: unable to locate package");
+        let entries = read_log();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tool, "testtool");
+        assert_eq!(entries[0].outcome, "failed");
+        assert_eq!(entries[0].exit_code, Some(1));
+
+        let rendered = render_log();
+        assert!(rendered.contains("testtool"));
+        assert!(rendered.contains("apt-get install -y testtool"));
+        assert!(rendered.contains("unable to locate package"));
+
+        if let Some(h) = old_home { std::env::set_var("HOME", h); } else { std::env::remove_var("HOME"); }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Real end-to-end proof the git method actually works, not just that it builds the right
+    /// string: clones evilginx2 for real, builds it for real (it vendors its deps, so this works
+    /// offline-after-clone too), and confirms the binary lands where `find()` looks for it.
+    /// Needs network + go on PATH, so it's `#[ignore]`d by default - run explicitly with
+    /// `cargo test --release -- --ignored git_install_script_evilginx2_actually_builds`.
+    #[test]
+    #[ignore]
+    fn git_install_script_evilginx2_actually_builds_end_to_end() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("beskar-test-e2e-{}", std::process::id()));
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &tmp);
+        forget();
+
+        let d = def_for("evilginx2").unwrap();
+        let script = git_install_script(d);
+        let out = std::process::Command::new("sh").arg("-c").arg(&script).output().expect("sh -c should spawn");
+        let ok = out.status.success();
+        if !ok {
+            eprintln!("stdout: {}", String::from_utf8_lossy(&out.stdout));
+            eprintln!("stderr: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        assert!(ok, "git_install_script for evilginx2 must exit 0");
+
+        let placed = tmp.join(".local/bin/evilginx");
+        assert!(placed.is_file(), "built binary should be copied to ~/.local/bin/evilginx");
+        forget();
+        assert_eq!(find("evilginx2"), Some(placed), "find() should locate the freshly built binary via ~/.local/bin");
+
+        if let Some(h) = old_home { std::env::set_var("HOME", h); } else { std::env::remove_var("HOME"); }
+        let _ = std::fs::remove_dir_all(&tmp);
+        forget();
     }
 }
