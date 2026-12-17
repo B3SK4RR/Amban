@@ -381,6 +381,14 @@ pub fn log_no_route(tool: &str) {
     log_attempt(tool, "-", "-", None, "no_route", "");
 }
 
+/// Same install log, same line shape, for `heal::self_heal`'s own attempts (update checks,
+/// diagnose-fix retries, git fallbacks, DB refreshers) - kept as one shared log rather than a
+/// second file so `beskar doctor --log` shows the complete picture of everything beskar has
+/// ever tried, boot-heal included.
+pub fn log_heal_attempt(tool: &str, method: &str, cmd: &str, exit_code: Option<i32>, outcome: &str, stderr_tail: &str) {
+    log_attempt(tool, method, cmd, exit_code, outcome, stderr_tail);
+}
+
 /// Read every recorded attempt back out, oldest first, for `beskar doctor --log`. Lines that
 /// don't parse (hand-edited, truncated by a crash mid-write) are skipped rather than failing
 /// the whole read.

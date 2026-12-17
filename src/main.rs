@@ -3,6 +3,7 @@ mod diagnose;
 mod engagement;
 mod engine;
 mod exec;
+mod heal;
 mod llm;
 mod out;
 mod rules;
@@ -32,6 +33,8 @@ fn help() {
     println!("    beskar teach <match> <note>   teach it something, e.g. teach 'openssh 7.2' 'user enum CVE-2018-15473'");
     println!("    beskar rules [--tag web]      list rules, risk and whether the tool is installed");
     println!("    beskar doctor [--yes]         check (and fetch) every tool and wordlist the rules need");
+    println!("    beskar doctor --heal [--yes]  force a full self-heal pass now (missing -> install, outdated -> update)");
+    println!("    beskar doctor --log [path]    print (or save) the install/self-heal event log");
     println!();
     println!("  {}", ui::gold("FLAGS"));
     println!("    --quick         scan only the top 1000 TCP ports (default is all 65535)");
@@ -163,6 +166,10 @@ fn cmd_hunt(args: &[String]) -> i32 {
     if !ui::is_tty() {
         o.plain = true;
     }
+    // Boot self-heal: the cadence check is one file read (no network, sub-millisecond) and runs
+    // on this thread; the actual heal pass, if due, is spawned on a detached background thread
+    // and immediately forgotten, so a hunt never waits on it even on a slow or offline box.
+    heal::maybe_background_heal();
     match hunt(o) {
         Ok(code) => code,
         Err(e) => {
@@ -648,6 +655,18 @@ fn cmd_rules(args: &[String]) -> i32 {
 }
 
 fn cmd_tools(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--heal") {
+        let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+        ui::banner();
+        println!("  {}", ui::gold("SELF-HEAL"));
+        println!("  {}", ui::dim("forced full pass: missing -> install, present -> update, failure -> diagnose -> retry -> git fallback -> skip"));
+        println!();
+        let out = out::Out::plain(PathBuf::new());
+        heal::self_heal(&out, yes);
+        println!();
+        ui::info(&format!("full log: beskar doctor --log  (written to {})", tools::log_path().display()));
+        return 0;
+    }
     if let Some(i) = args.iter().position(|a| a == "--log") {
         let rendered = tools::render_log();
         match args.get(i + 1).filter(|a| !a.starts_with('-')) {
