@@ -648,6 +648,23 @@ fn cmd_rules(args: &[String]) -> i32 {
 }
 
 fn cmd_tools(args: &[String]) -> i32 {
+    if let Some(i) = args.iter().position(|a| a == "--log") {
+        let rendered = tools::render_log();
+        match args.get(i + 1).filter(|a| !a.starts_with('-')) {
+            Some(path) => match std::fs::write(path, &rendered) {
+                Ok(()) => ui::win(&format!("install log written to {}", path)),
+                Err(e) => {
+                    ui::fail(&format!("couldn't write {}: {}", path, e));
+                    return 1;
+                }
+            },
+            None => {
+                println!("  {}", ui::gold(&format!("INSTALL LOG — {}", tools::log_path().display())));
+                print!("{}", rendered);
+            }
+        }
+        return 0;
+    }
     let yes = args.iter().any(|a| a == "--yes" || a == "-y");
     let rs = match rules::load() {
         Ok(r) => r,
@@ -700,6 +717,8 @@ fn cmd_tools(args: &[String]) -> i32 {
         }
     }
     println!();
+    wbird_coverage(&mut missing);
+    println!();
     if missing.is_empty() {
         ui::win("armory full. nothing to fetch. we are so back.");
         return 0;
@@ -710,6 +729,41 @@ fn cmd_tools(args: &[String]) -> i32 {
     0
 }
 
+/// Checks every CLI binary wbird's 16 backend abilities shell out to (tools::WBIRD_BINS, which
+/// mirrors wbird's own src/backends registry) and reports, per binary: present/missing and the
+/// install route beskar would use. A fully green report here is the actual guarantee that every
+/// wbird ability can run - not just that Amban's own 29-tool recon catalog is satisfied. Any
+/// catalog `ToolDef` that's missing and not already queued gets added to `missing` so the normal
+/// fetch flow below picks it up too.
+fn wbird_coverage(missing: &mut Vec<&'static tools::ToolDef>) {
+    println!("  {}", ui::gold("WBIRD BACKEND COVERAGE"));
+    println!("  {}", ui::dim("every CLI binary wbird's 16 abilities invoke — mirrors wbird/src/backends"));
+    for wb in tools::WBIRD_BINS {
+        let def = tools::def_for(wb.bin);
+        match tools::find(wb.bin) {
+            Some(p) => {
+                println!("    {} {:<30} {:<18} {}", ui::green("✓"), wb.ability, ui::dim(wb.bin), ui::dim(&p.display().to_string()));
+            }
+            None => {
+                let route = def
+                    .map(|d| tools::methods_for(d.name))
+                    .filter(|ms| !ms.is_empty())
+                    .map(|ms| ms[0].label.clone())
+                    .unwrap_or_else(|| "no install route — needs manual install".to_string());
+                println!("    {} {:<30} {:<18} {}", ui::red("✗"), wb.ability, ui::dim(wb.bin), ui::orange(&route));
+                if let Some(d) = def {
+                    if !d.note.is_empty() {
+                        println!("        {}", ui::dim(d.note));
+                    }
+                    if !missing.iter().any(|m| m.name == d.name) {
+                        missing.push(d);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Install each missing catalog tool (per-tool spinner comes from tools::install), then seclists if a wordlist is absent.
 fn install_missing(missing: &[&tools::ToolDef], rs: &rules::RuleSet, yes: bool) {
     let mut boot = bootstrap::Boot::new(yes);
@@ -718,6 +772,7 @@ fn install_missing(missing: &[&tools::ToolDef], rs: &rules::RuleSet, yes: bool) 
     for d in missing {
         if tools::methods_for(d.name).is_empty() {
             println!("    {} {} no install route on this box", ui::dim("·"), d.name);
+            tools::log_no_route(d.name);
             continue;
         }
         boot.ensure(d.name, &out);
