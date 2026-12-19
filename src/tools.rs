@@ -610,7 +610,9 @@ pub fn ensure_latest(name: &str, out: &Out) {
     forget();
 }
 
-#[cfg(test)]
+// Unix-only: it chmod's a fake binary executable to test PATH precedence, which is a Unix
+// permission-bit concept (Windows determines executability by extension, not mode bits).
+#[cfg(all(test, unix))]
 mod rustup_precedence_tests {
     use super::locate_bin;
     use std::fs;
