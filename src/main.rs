@@ -184,6 +184,13 @@ fn cmd_hunt(args: &[String]) -> i32 {
 /// root; asking here beats a scan silently degrading to a slower connect-scan, or an install
 /// failing later on a `sudo -n` call with nothing cached. No-op if we're already root, if there's
 /// no terminal to prompt a password through (scripted/piped run), or if `sudo` isn't installed.
+#[cfg(not(unix))]
+fn ensure_root(_reason: &str, _extra_env: Option<(&str, String)>) {
+    // sudo re-exec (std::os::unix::process::CommandExt::exec) is Unix-only by nature — nothing
+    // to do on other platforms. Dev-build-only fallback; Amban's real target is Linux.
+}
+
+#[cfg(unix)]
 fn ensure_root(reason: &str, extra_env: Option<(&str, String)>) {
     if scan::is_root() || !ui::is_tty() {
         return;
